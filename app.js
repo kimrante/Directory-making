@@ -1657,6 +1657,7 @@
         <span><i></i> 상위 → 하위 폴더 (블럭 위에 놓아 조립)</span>
         <span><i class="dash"></i> 자유 연결 (손잡이로 이은 선)</span>
       </div>
+      <p class="hint">이 패널은 왼쪽 경계를 끌어 넓히거나 좁힐 수 있어요. (더블클릭하면 기본 크기)</p>
       <h3>저장</h3>
       <p class="hint">작업 내용은 이 브라우저에 자동 저장돼요. 다른 기기로 옮기거나 백업하려면 <b>JSON 내보내기</b>를 쓰고, <b>JSON 불러오기</b>로 다시 열 수 있어요.</p>`;
     panelBody.append(g);
@@ -3162,6 +3163,81 @@
       refresh();
     });
   }
+  // ---------- 오른쪽 패널 크기 조절 (좁은 화면에서는 아래 패널의 높이) ----------
+  const panelEl = $('#panel');
+  const resizer = $('#panel-resizer');
+  const PANEL_KEY = 'directory-policy:panel-size';
+  let panelSize = {};
+  try { panelSize = JSON.parse(localStorage.getItem(PANEL_KEY)) || {}; } catch (_) { panelSize = {}; }
+  const stacked = () => window.matchMedia('(max-width: 760px)').matches;
+  const clampW = (w) => clamp(Math.round(w), 220, Math.max(220, Math.round(window.innerWidth * 0.7)));
+  const clampH = (h) => clamp(Math.round(h), 120, Math.max(120, Math.round(window.innerHeight * 0.8)));
+  function applyPanelSize() {
+    const col = stacked();
+    resizer.setAttribute('aria-orientation', col ? 'horizontal' : 'vertical');
+    if (col) {
+      panelEl.style.width = '';
+      panelEl.style.height = panelSize.h ? clampH(panelSize.h) + 'px' : '';
+      panelEl.style.maxHeight = panelSize.h ? 'none' : '';
+    } else {
+      panelEl.style.height = '';
+      panelEl.style.maxHeight = '';
+      panelEl.style.width = panelSize.w ? clampW(panelSize.w) + 'px' : '';
+    }
+  }
+  function savePanelSize() {
+    try { localStorage.setItem(PANEL_KEY, JSON.stringify(panelSize)); } catch (_) { /* 저장 실패는 무시 */ }
+  }
+  function setPanelSize(v) {
+    if (stacked()) panelSize.h = clampH(v); else panelSize.w = clampW(v);
+    applyPanelSize();
+  }
+  let panelDrag = null;
+  resizer.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const col = stacked();
+    panelDrag = { col, start: col ? e.clientY : e.clientX, size: col ? panelEl.offsetHeight : panelEl.offsetWidth };
+    try { resizer.setPointerCapture(e.pointerId); } catch (_) { /* 무시 */ }
+    resizer.classList.add('active');
+    document.body.classList.add('panel-resizing');
+    document.body.classList.toggle('rows', col);
+  });
+  resizer.addEventListener('pointermove', (e) => {
+    if (!panelDrag) return;
+    // 손잡이를 왼쪽(위)으로 끌수록 패널이 커짐
+    const d = panelDrag.start - (panelDrag.col ? e.clientY : e.clientX);
+    setPanelSize(panelDrag.size + d);
+  });
+  const endPanelDrag = () => {
+    if (!panelDrag) return;
+    panelDrag = null;
+    resizer.classList.remove('active');
+    document.body.classList.remove('panel-resizing', 'rows');
+    savePanelSize();
+  };
+  resizer.addEventListener('pointerup', endPanelDrag);
+  resizer.addEventListener('pointercancel', endPanelDrag);
+  resizer.addEventListener('dblclick', () => {
+    // 기본 크기로
+    if (stacked()) delete panelSize.h; else delete panelSize.w;
+    applyPanelSize();
+    savePanelSize();
+  });
+  resizer.addEventListener('keydown', (e) => {
+    const col = stacked();
+    const grow = col ? 'ArrowUp' : 'ArrowLeft';
+    const shrink = col ? 'ArrowDown' : 'ArrowRight';
+    if (e.key !== grow && e.key !== shrink) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const cur = col ? panelEl.offsetHeight : panelEl.offsetWidth;
+    setPanelSize(cur + (e.key === grow ? 1 : -1) * (e.shiftKey ? 64 : 16));
+    savePanelSize();
+  });
+  window.addEventListener('resize', applyPanelSize);
+  applyPanelSize();
+
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(() => {
       viewW = canvas.clientWidth;

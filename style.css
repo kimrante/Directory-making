@@ -676,3 +676,36 @@ body.node-dragging .panel { pointer-events: none; }
 }
 .b-fold.open { background: #fff; color: var(--c, var(--accent)); }
 .b-fold:hover { filter: brightness(1.08); }
+
+/* ---------- 패널 크기 조절 손잡이 ---------- */
+.panel-resizer {
+  position: relative;
+  flex: none;
+  width: 8px;
+  margin-right: -8px; /* 패널 테두리 위에 겹쳐서 자리를 차지하지 않음 */
+  z-index: 6;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.panel-resizer::after {
+  content: "";
+  width: 4px;
+  height: 36px;
+  border-radius: 999px;
+  background: #c9d0dc;
+  opacity: 0;
+  transition: opacity .15s, background .15s;
+}
+.panel-resizer:hover::after, .panel-resizer:focus-visible::after, .panel-resizer.active::after { opacity: 1; }
+.panel-resizer.active::after, .panel-resizer:focus-visible::after { background: var(--accent); }
+body.panel-resizing { cursor: col-resize; user-select: none; }
+body.panel-resizing.rows { cursor: row-resize; }
+body.panel-resizing .canvas, body.panel-resizing .panel { pointer-events: none; }
+@media (max-width: 760px) {
+  .panel-resizer { width: auto; height: 12px; margin: 0 0 -6px; cursor: row-resize; }
+  .panel-resizer::after { width: 36px; height: 4px; opacity: 1; }
+}
