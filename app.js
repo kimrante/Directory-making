@@ -470,7 +470,7 @@
   }
 
   // 트리 구조에 맞춰 자동 정렬
-  function layoutAll() {
+  function layoutAll(roots = state.nodes.filter((n) => !n.parentId), startX = 0, startY = 0) {
     const GAP_X = 70, GAP_Y = 18, ROOT_GAP = 50;
     const visiting = new Set();
     const place = (n, x, y0) => {
@@ -489,8 +489,8 @@
       n.y = y0;
       return b.h;
     };
-    let y = 0;
-    for (const r of state.nodes.filter((n) => !n.parentId)) y += place(r, 0, y) + ROOT_GAP;
+    let y = startY;
+    for (const r of roots) y += place(r, startX, y) + ROOT_GAP;
     for (const n of state.nodes) {
       const el = blockEls.get(n.id);
       if (el) { el.style.left = n.x + 'px'; el.style.top = n.y + 'px'; }
@@ -993,9 +993,14 @@
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const next = normalize(JSON.parse(String(reader.result)));
+        const parsed = parseAnyJSON(String(reader.result));
         if (state.nodes.length && !confirm('불러온 파일로 현재 캔버스를 바꿀까요?')) return;
-        state = next;
+        if (parsed.kind === 'tree') {
+          loadTree(parsed.roots, false);
+          toast(`'${file.name}' 을(를) 불러왔어요. (폴더 ${state.nodes.length}개)`);
+          return;
+        }
+        state = parsed.state;
         selected = null;
         render();
         renderPanel();
@@ -1183,6 +1188,435 @@
   $('#zoom-out').addEventListener('click', () => zoomCenter(1 / 1.2));
   $('#zoom-reset').addEventListener('click', () => zoomCenter(1 / state.view.scale));
   $('#zoom-fit').addEventListener('click', fit);
+
+  // ================= 폴더 구조 JSON (트리 형식) =================
+  const TREE_MAX_NODES = 3000;   // JSON으로 띄울 수 있는 최대 폴더 수
+  const SCAN_MAX_NODES = 1500;   // 로컬 분석 결과에 넣을 최대 폴더 수
+  const SCAN_MAX_FILES = 300000; // 로컬 분석 시 읽을 최대 파일 수
+  const DEFAULT_EXCLUDES = 'node_modules, .git, .svn, .hg, .next, .nuxt, dist, build, out, target, __pycache__, .venv, venv, .idea, .vscode';
+
+  const SAMPLE_TREE = {
+    name: 'project',
+    owner: 'PM',
+    attrs: { '권한': '팀 전체 읽기' },
+    children: [
+      { name: 'docs', owner: '기획팀', attrs: { '보존 기간': '영구' }, children: [{ name: '회의록' }, { name: '요구사항' }] },
+      { name: 'src', owner: '개발팀', attrs: { '권한': '개발팀 쓰기' }, children: [{ name: 'components' }, { name: 'utils' }] },
+      { name: 'archive', attrs: { '권한': '읽기 전용', '보존 기간': '3년' } },
+    ],
+  };
+
+  // attrs: {키: 값} 객체, [{key, value}] 배열, [[키, 값]] 배열 모두 허용
+  function treeAttrs(a) {
+    if (a == null) return [];
+    const str = (v) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''));
+    if (Array.isArray(a)) {
+      return a.map((x) => {
+        if (Array.isArray(x)) return { key: str(x[0]), value: str(x[1]) };
+        if (x && typeof x === 'object') return { key: str(x.key), value: str(x.value) };
+        return null;
+      }).filter(Boolean);
+    }
+    if (typeof a === 'object') return Object.entries(a).map(([k, v]) => ({ key: k, value: str(v) }));
+    throw new Error('attrs는 { "키": "값" } 형태의 객체여야 합니다.');
+  }
+
+  function parseTree(data) {
+    const list = Array.isArray(data) ? data : [data];
+    if (!list.length) throw new Error('폴더가 하나도 없어요.');
+    let count = 0;
+    const conv = (t, depth, where) => {
+      if (!t || typeof t !== 'object' || Array.isArray(t)) {
+        throw new Error(`${where}: 폴더는 { "name": "..." } 형태의 객체여야 합니다.`);
+      }
+      if (depth > 64) throw new Error('폴더 깊이가 너무 깊어요. (최대 64단계)');
+      if (++count > TREE_MAX_NODES) throw new Error(`폴더가 너무 많아요. (최대 ${TREE_MAX_NODES}개)`);
+      const name = String(t.name ?? '');
+      const label = name || where;
+      const kids = t.children == null ? [] : t.children;
+      if (!Array.isArray(kids)) throw new Error(`'${label}'의 children은 배열 [ ] 이어야 합니다.`);
+      let attrs;
+      try { attrs = treeAttrs(t.attrs); } catch (e) { throw new Error(`'${label}': ${e.message}`); }
+      return {
+        name,
+        owner: String(t.owner ?? ''),
+        attrs,
+        color: /^#[0-9a-f]{6}$/i.test(t.color) ? t.color : null,
+        children: kids.map((c, i) => conv(c, depth + 1, `'${label}'의 ${i + 1}번째 하위 폴더`)),
+      };
+    };
+    return list.map((t, i) => conv(t, 0, `${i + 1}번째 최상위 폴더`));
+  }
+
+  // 전체 형식(nodes/links) 또는 폴더 구조(트리) 형식을 구분해서 읽기
+  function parseAnyJSON(text) {
+    const data = JSON.parse(text);
+    if (data && typeof data === 'object' && !Array.isArray(data) && Array.isArray(data.nodes)) {
+      return { kind: 'full', state: normalize(data) };
+    }
+    const tree = data && typeof data === 'object' && !Array.isArray(data) && data.tree !== undefined ? data.tree : data;
+    return { kind: 'tree', roots: parseTree(tree) };
+  }
+
+  function loadTree(roots, append) {
+    let startX = 0;
+    let startY = 0;
+    if (append && state.nodes.length) {
+      const b = bounds();
+      startX = b.minX;
+      startY = b.maxY + 80;
+    } else {
+      state = emptyState();
+    }
+    selected = null;
+    const rootOffset = state.nodes.filter((n) => !n.parentId).length;
+    const created = [];
+    const build = (t, parentId, color, depth) => {
+      const n = addNode({ name: t.name, owner: t.owner, attrs: t.attrs.map((a) => ({ ...a })), color: t.color || color, parentId });
+      if (!parentId) created.push(n);
+      t.children.forEach((c, i) => build(c, n.id, depth === 0 ? COLORS[(i + 1) % COLORS.length] : n.color, depth + 1));
+    };
+    roots.forEach((r, i) => build(r, null, COLORS[(rootOffset + i) % COLORS.length], 0));
+    render();
+    renderPanel();
+    layoutAll(created, startX, startY);
+    fit();
+    save();
+  }
+
+  // 전체 형식 파일을 현재 캔버스에 덧붙이기 (id를 새로 만들어 충돌 방지)
+  function mergeState(next) {
+    if (!next.nodes.length) return;
+    let dx = 0;
+    let dy = 0;
+    if (state.nodes.length) {
+      const b = bounds();
+      const minX = Math.min(...next.nodes.map((n) => n.x));
+      const minY = Math.min(...next.nodes.map((n) => n.y));
+      dx = b.minX - minX;
+      dy = b.maxY + 80 - minY;
+    }
+    const idMap = new Map(next.nodes.map((n) => [n.id, uid('n')]));
+    for (const n of next.nodes) {
+      state.nodes.push({ ...n, id: idMap.get(n.id), parentId: n.parentId ? idMap.get(n.parentId) : null, x: n.x + dx, y: n.y + dy });
+    }
+    for (const l of next.links) state.links.push({ ...l, id: uid('l'), from: idMap.get(l.from), to: idMap.get(l.to) });
+    selected = null;
+    render();
+    renderPanel();
+    fit();
+    save();
+  }
+
+  // 현재 캔버스를 폴더 구조(트리) JSON으로
+  function canvasToTree() {
+    const visiting = new Set();
+    const conv = (n) => {
+      visiting.add(n.id);
+      const o = { name: n.name };
+      if (n.owner.trim()) o.owner = n.owner;
+      const attrs = n.attrs.filter((a) => a.key.trim() || a.value.trim());
+      if (attrs.length) {
+        const keys = attrs.map((a) => a.key);
+        o.attrs = new Set(keys).size === keys.length
+          ? Object.fromEntries(attrs.map((a) => [a.key, a.value]))
+          : attrs.map((a) => ({ key: a.key, value: a.value }));
+      }
+      o.color = n.color;
+      const kids = childrenOf(n.id).filter((k) => !visiting.has(k.id));
+      if (kids.length) o.children = kids.map(conv);
+      return o;
+    };
+    const roots = state.nodes.filter((n) => !n.parentId).map(conv);
+    return roots.length === 1 ? roots[0] : roots;
+  }
+
+  // ---------- 로컬 폴더 분석 ----------
+  function formatBytes(b) {
+    if (b < 1024) return b + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = b;
+    let i = -1;
+    do { v /= 1024; i++; } while (v >= 1024 && i < units.length - 1);
+    return (v >= 100 ? Math.round(v) : v.toFixed(1)) + ' ' + units[i];
+  }
+
+  function topExtensions(files) {
+    const m = new Map();
+    for (const f of files) {
+      const dot = f.name.lastIndexOf('.');
+      if (dot <= 0 || dot === f.name.length - 1) continue;
+      const ext = f.name.slice(dot + 1).toLowerCase();
+      m.set(ext, (m.get(ext) || 0) + 1);
+    }
+    return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([e, c]) => `${e} ${c}`).join(', ');
+  }
+
+  function readScanOptions() {
+    const depth = clamp(parseInt($('#scan-depth').value, 10) || 4, 1, 30);
+    $('#scan-depth').value = depth;
+    return {
+      maxDepth: depth,
+      excludes: new Set($('#scan-exclude').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)),
+      skipHidden: $('#scan-hidden').checked,
+      withStats: $('#scan-stats').checked,
+    };
+  }
+
+  const makeDir = (name) => ({ name, files: [], dirs: new Map(), excluded: [] });
+  const isExcludedDir = (name, opts) => opts.excludes.has(name.toLowerCase()) || (opts.skipHidden && name.startsWith('.'));
+
+  // 폴더 선택 창(File System Access API)으로 고른 폴더 읽기 — 빈 폴더도 포함
+  async function scanHandle(handle, opts, onProgress) {
+    const root = makeDir(handle.name);
+    const st = { files: 0, truncated: false };
+    const walk = async (h, node) => {
+      for await (const [name, entry] of h.entries()) {
+        if (st.files >= SCAN_MAX_FILES) { st.truncated = true; return; }
+        if (entry.kind === 'directory') {
+          if (isExcludedDir(name, opts)) { node.excluded.push(name); continue; }
+          const child = makeDir(name);
+          node.dirs.set(name, child);
+          await walk(entry, child);
+        } else {
+          if (opts.skipHidden && name.startsWith('.')) continue;
+          let size = 0;
+          if (opts.withStats) {
+            try { size = (await entry.getFile()).size; } catch (_) { /* 읽을 수 없는 파일은 0으로 */ }
+          }
+          node.files.push({ name, size });
+          if (++st.files % 250 === 0) onProgress(st.files);
+        }
+      }
+    };
+    await walk(handle, root);
+    return { root, truncated: st.truncated };
+  }
+
+  // <input webkitdirectory>로 고른 파일 목록에서 폴더 구조 만들기 — 빈 폴더는 브라우저가 알려주지 않음
+  function scanFileList(list, opts) {
+    let root = null;
+    let n = 0;
+    for (const f of list) {
+      if (n >= SCAN_MAX_FILES) return { root, truncated: true };
+      const parts = (f.webkitRelativePath || f.name).split('/').filter(Boolean);
+      if (parts.length < 2) continue;
+      if (!root) root = makeDir(parts[0]);
+      let node = root;
+      let skip = false;
+      for (let i = 1; i < parts.length - 1; i++) {
+        const name = parts[i];
+        if (isExcludedDir(name, opts)) {
+          if (!node.excluded.includes(name)) node.excluded.push(name);
+          skip = true;
+          break;
+        }
+        let c = node.dirs.get(name);
+        if (!c) { c = makeDir(name); node.dirs.set(name, c); }
+        node = c;
+      }
+      if (skip) continue;
+      const fname = parts[parts.length - 1];
+      if (opts.skipHidden && fname.startsWith('.')) continue;
+      node.files.push({ name: fname, size: f.size });
+      n++;
+    }
+    return { root, truncated: false };
+  }
+
+  function dirToTree(root, opts) {
+    const totals = new Map();
+    const total = (d) => {
+      if (totals.has(d)) return totals.get(d);
+      const r = { files: d.files.length, size: d.files.reduce((s, f) => s + f.size, 0), dirs: d.dirs.size };
+      for (const c of d.dirs.values()) {
+        const t = total(c);
+        r.files += t.files;
+        r.size += t.size;
+        r.dirs += t.dirs;
+      }
+      totals.set(d, r);
+      return r;
+    };
+    let count = 0;
+    let truncated = false;
+    const conv = (d, depth) => {
+      count++;
+      const o = { name: d.name };
+      const attrs = {};
+      if (opts.withStats) {
+        const t = total(d);
+        attrs['파일'] = `${d.files.length}개` + (t.files !== d.files.length ? ` (하위 포함 ${t.files}개)` : '');
+        attrs['크기'] = formatBytes(t.size);
+        const ext = topExtensions(d.files);
+        if (ext) attrs['주요 확장자'] = ext;
+      }
+      if (d.excluded.length) attrs['제외한 폴더'] = d.excluded.join(', ');
+      const kids = [...d.dirs.values()].sort((a, b) => a.name.localeCompare(b.name, 'ko'));
+      if (kids.length && depth >= opts.maxDepth) {
+        attrs['하위 폴더'] = `${total(d).dirs}개 (깊이 제한으로 생략)`;
+      }
+      if (Object.keys(attrs).length) o.attrs = attrs;
+      if (kids.length && depth < opts.maxDepth) {
+        o.children = [];
+        for (const k of kids) {
+          if (count >= SCAN_MAX_NODES) {
+            truncated = true;
+            attrs['하위 폴더'] = `일부 생략 (최대 ${SCAN_MAX_NODES}개 도달)`;
+            o.attrs = attrs;
+            break;
+          }
+          o.children.push(conv(k, depth + 1));
+        }
+      }
+      return o;
+    };
+    const tree = conv(root, 0);
+    return { tree, count, truncated };
+  }
+
+  function setScanStatus(text, isError = false) {
+    const s = $('#scan-status');
+    s.textContent = text;
+    s.classList.toggle('error', isError);
+  }
+
+  function finishScan(result, opts) {
+    if (!result.root) {
+      setScanStatus('읽을 수 있는 파일이 없어요. 이 브라우저는 빈 폴더를 읽지 못해요. (Chrome·Edge에서는 빈 폴더도 읽어요)', true);
+      return;
+    }
+    const { tree, count, truncated } = dirToTree(result.root, opts);
+    $('#tree-text').value = JSON.stringify(tree, null, 2);
+    $('#tree-error').textContent = '';
+    const notes = [];
+    if (truncated) notes.push(`폴더가 많아 ${SCAN_MAX_NODES}개까지만 넣었어요`);
+    if (result.truncated) notes.push(`파일이 많아 ${SCAN_MAX_FILES.toLocaleString()}개까지만 읽었어요`);
+    setScanStatus(`'${result.root.name}' 분석 완료: 폴더 ${count}개${notes.length ? ' · ' + notes.join(' · ') : ''}. 아래 JSON을 확인한 뒤 [캔버스에 띄우기]를 누르세요.`);
+  }
+
+  let scanning = false;
+  async function pickLocalFolder() {
+    if (scanning) return;
+    const opts = readScanOptions();
+    if (typeof window.showDirectoryPicker !== 'function') {
+      $('#dir-input').click();
+      return;
+    }
+    let handle;
+    try {
+      handle = await window.showDirectoryPicker({ mode: 'read' });
+    } catch (e) {
+      if (e && e.name === 'AbortError') return; // 사용자가 취소
+      // 보안 정책 등으로 막히면 파일 선택 방식으로 대신
+      $('#dir-input').click();
+      return;
+    }
+    scanning = true;
+    $('#scan-btn').disabled = true;
+    setScanStatus('분석 중…');
+    try {
+      const result = await scanHandle(handle, opts, (n) => setScanStatus(`분석 중… 파일 ${n.toLocaleString()}개`));
+      finishScan(result, opts);
+    } catch (e) {
+      setScanStatus('분석 실패: ' + (e && e.message ? e.message : e), true);
+    } finally {
+      scanning = false;
+      $('#scan-btn').disabled = false;
+    }
+  }
+
+  // ---------- 창 열기 / 버튼 ----------
+  const treeModal = $('#tree-modal');
+  $('#scan-exclude').value = DEFAULT_EXCLUDES;
+
+  function openTreeModal() {
+    $('#tree-error').textContent = '';
+    if (typeof treeModal.showModal === 'function') treeModal.showModal();
+    else treeModal.setAttribute('open', '');
+  }
+  function closeTreeModal() {
+    if (typeof treeModal.close === 'function') treeModal.close();
+    else treeModal.removeAttribute('open');
+  }
+
+  function applyTreeText() {
+    const err = $('#tree-error');
+    err.textContent = '';
+    const text = $('#tree-text').value.trim();
+    if (!text) {
+      err.textContent = 'JSON을 입력하거나 로컬 폴더를 분석해 주세요.';
+      return;
+    }
+    let parsed;
+    try {
+      parsed = parseAnyJSON(text);
+    } catch (e) {
+      err.textContent = e instanceof SyntaxError ? 'JSON 문법 오류: ' + e.message : e.message;
+      return;
+    }
+    const append = $('#tree-append').checked;
+    if (!append && state.nodes.length && !confirm('현재 캔버스를 이 폴더 구조로 바꿀까요?\n(기존 내용을 남기려면 [기존 캔버스에 추가]를 체크하세요.)')) return;
+    const before = state.nodes.length;
+    if (parsed.kind === 'tree') {
+      loadTree(parsed.roots, append);
+    } else if (append) {
+      mergeState(parsed.state);
+    } else {
+      state = parsed.state;
+      selected = null;
+      render();
+      renderPanel();
+      fit();
+      save();
+    }
+    closeTreeModal();
+    const added = append ? state.nodes.length - before : state.nodes.length;
+    toast(`폴더 ${added}개를 캔버스에 띄웠어요.`);
+  }
+
+  async function copyTreeText() {
+    const ta = $('#tree-text');
+    if (!ta.value) { toast('복사할 JSON이 없어요.'); return; }
+    try {
+      await navigator.clipboard.writeText(ta.value);
+    } catch (_) {
+      ta.select();
+      document.execCommand('copy');
+    }
+    toast('JSON을 복사했어요.');
+  }
+
+  $('#btn-tree').addEventListener('click', openTreeModal);
+  $('#tree-close').addEventListener('click', closeTreeModal);
+  $('#tree-cancel').addEventListener('click', closeTreeModal);
+  $('#tree-apply').addEventListener('click', applyTreeText);
+  $('#scan-btn').addEventListener('click', pickLocalFolder);
+  $('#dir-input').addEventListener('change', (e) => {
+    const files = e.target.files;
+    if (files && files.length) {
+      const opts = readScanOptions();
+      setScanStatus('분석 중…');
+      finishScan(scanFileList(files, opts), opts);
+    }
+    e.target.value = '';
+  });
+  $('#tree-sample').addEventListener('click', () => {
+    $('#tree-text').value = JSON.stringify(SAMPLE_TREE, null, 2);
+    $('#tree-error').textContent = '';
+  });
+  $('#tree-from-canvas').addEventListener('click', () => {
+    if (!state.nodes.length) { toast('캔버스가 비어 있어요.'); return; }
+    $('#tree-text').value = JSON.stringify(canvasToTree(), null, 2);
+    $('#tree-error').textContent = '';
+    toast('현재 캔버스를 폴더 구조 JSON으로 바꿨어요. (자유 선 연결과 위치는 들어가지 않아요)');
+  });
+  $('#tree-copy').addEventListener('click', copyTreeText);
+  $('#tree-save').addEventListener('click', () => {
+    const text = $('#tree-text').value.trim();
+    if (!text) { toast('저장할 JSON이 없어요.'); return; }
+    download(new Blob([text + '\n'], { type: 'application/json' }), `folder-tree-${stamp()}.json`);
+  });
 
   // ================= 시작 =================
   function init() {

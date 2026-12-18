@@ -18,6 +18,7 @@
       <select class="btn" id="tpl-select" aria-label="템플릿 불러오기">
         <option value="">📋 템플릿…</option>
       </select>
+      <button class="btn" id="btn-tree" type="button" title="로컬 폴더를 분석하거나 JSON으로 폴더 구조를 입력">🧭 폴더 구조 JSON</button>
       <button class="btn" id="btn-layout" type="button" title="트리 구조에 맞춰 블럭을 자동으로 정렬">↹ 자동 정렬</button>
       <span class="sep" aria-hidden="true"></span>
       <button class="btn" id="btn-import" type="button">📂 JSON 불러오기</button>
@@ -52,6 +53,64 @@
       <div class="panel-body" id="panel-body"></div>
     </aside>
   </main>
+
+  <dialog class="modal" id="tree-modal" aria-labelledby="tree-title">
+    <div class="modal-box">
+      <header class="modal-head">
+        <h2 id="tree-title">🧭 폴더 구조 JSON</h2>
+        <button class="icon-btn" type="button" id="tree-close" aria-label="닫기">×</button>
+      </header>
+
+      <section class="modal-sec">
+        <h3>1. 로컬 폴더 분석 <span class="muted">(선택)</span></h3>
+        <p class="hint">내 컴퓨터의 폴더를 고르면 하위 폴더 구조를 읽어서 아래 JSON을 만들어 줘요.
+          파일 내용은 읽지 않으며, 어디에도 업로드되지 않고 이 브라우저 안에서만 분석해요.</p>
+        <div class="scan-opts">
+          <label class="field"><span>최대 깊이</span>
+            <input type="number" id="scan-depth" class="input" min="1" max="30" value="4"></label>
+          <label class="field grow"><span>제외할 폴더 (쉼표로 구분)</span>
+            <input type="text" id="scan-exclude" class="input" spellcheck="false"></label>
+        </div>
+        <label class="check"><input type="checkbox" id="scan-hidden" checked> 숨김 폴더·파일(.으로 시작) 제외</label>
+        <label class="check"><input type="checkbox" id="scan-stats" checked> 파일 수·크기·주요 확장자를 속성으로 넣기</label>
+        <div class="row">
+          <button type="button" class="btn primary" id="scan-btn">📁 로컬 폴더 선택</button>
+          <span class="scan-status" id="scan-status" aria-live="polite"></span>
+        </div>
+        <input type="file" id="dir-input" webkitdirectory multiple hidden>
+      </section>
+
+      <section class="modal-sec">
+        <h3>2. 폴더 구조 JSON <span class="muted">— 직접 입력하거나 고칠 수 있어요</span></h3>
+        <div class="row wrap">
+          <button type="button" class="btn small" id="tree-sample">예시 넣기</button>
+          <button type="button" class="btn small" id="tree-from-canvas">현재 캔버스 → JSON</button>
+          <button type="button" class="btn small" id="tree-copy">복사</button>
+          <button type="button" class="btn small" id="tree-save">파일로 저장</button>
+        </div>
+        <textarea id="tree-text" class="input code" spellcheck="false" aria-label="폴더 구조 JSON"
+          placeholder='{ "name": "project", "children": [ { "name": "docs" }, { "name": "src" } ] }'></textarea>
+        <p class="tree-error" id="tree-error" role="alert"></p>
+        <details class="format">
+          <summary>JSON 형식 보기</summary>
+          <ul class="hint">
+            <li><code>name</code> 폴더 이름, <code>owner</code> 담당자, <code>attrs</code> 키:값 속성, <code>children</code> 하위 폴더 배열</li>
+            <li><code>attrs</code>는 <code>{"권한": "읽기 전용"}</code>처럼 객체로 써요. <code>color</code>(예: <code>"#22a06b"</code>)도 넣을 수 있어요.</li>
+            <li>최상위 폴더가 여러 개면 <code>[ {...}, {...} ]</code>처럼 배열로 쓰면 돼요.</li>
+            <li>💾 JSON 내보내기로 저장한 전체 파일(<code>nodes</code>, <code>links</code>)도 붙여 넣을 수 있어요.</li>
+          </ul>
+        </details>
+      </section>
+
+      <footer class="modal-foot">
+        <label class="check"><input type="checkbox" id="tree-append"> 기존 캔버스에 추가 (끄면 캔버스를 교체)</label>
+        <div class="row">
+          <button type="button" class="btn" id="tree-cancel">취소</button>
+          <button type="button" class="btn primary" id="tree-apply">캔버스에 띄우기</button>
+        </div>
+      </footer>
+    </div>
+  </dialog>
 
   <div class="toast" id="toast" role="status"></div>
 
