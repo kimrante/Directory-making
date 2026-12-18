@@ -14,12 +14,16 @@
       <span class="brand-name">Directory Policy</span>
     </div>
     <nav class="tools" aria-label="도구 모음">
+      <button class="btn icon" id="btn-undo" type="button" title="되돌리기 (Ctrl+Z)" aria-label="되돌리기" disabled>↶</button>
+      <button class="btn icon" id="btn-redo" type="button" title="다시 하기 (Ctrl+Shift+Z)" aria-label="다시 하기" disabled>↷</button>
+      <span class="sep" aria-hidden="true"></span>
       <button class="btn primary" id="btn-add" type="button">＋ 폴더 추가</button>
       <select class="btn" id="tpl-select" aria-label="템플릿 불러오기">
         <option value="">📋 템플릿…</option>
       </select>
       <button class="btn" id="btn-tree" type="button" title="로컬 폴더를 분석하거나 JSON으로 폴더 구조를 입력">🧭 폴더 구조 JSON</button>
       <button class="btn" id="btn-layout" type="button" title="트리 구조에 맞춰 블럭을 자동으로 정렬">↹ 자동 정렬</button>
+      <label class="btn toggle" title="끄면 선택한 블럭만 움직여요 (상하위 관계는 그대로)"><input type="checkbox" id="opt-move-kids" checked> 하위 폴더 함께 이동</label>
       <span class="sep" aria-hidden="true"></span>
       <button class="btn" id="btn-import" type="button">📂 JSON 불러오기</button>
       <button class="btn" id="btn-export" type="button">💾 JSON 내보내기</button>
@@ -38,6 +42,8 @@
         <div class="blocks" id="blocks"></div>
       </div>
       <canvas class="overview-layer" id="overview" aria-hidden="true"></canvas>
+      <div class="marquee" id="marquee" aria-hidden="true"></div>
+      <canvas class="minimap" id="minimap" title="미니맵 · 누르거나 끌어서 이동" aria-label="미니맵: 누르거나 끌어서 화면 이동"></canvas>
       <div class="overview-hint" id="overview-hint">축소 보기 · 클릭하면 폴더 선택, 더블클릭하면 확대</div>
       <div class="empty-hint" id="empty-hint">
         <p><strong>빈 캔버스예요.</strong></p>
@@ -48,6 +54,7 @@
         <button type="button" id="zoom-reset" title="100%로">100%</button>
         <button type="button" id="zoom-in" title="확대">＋</button>
         <button type="button" id="zoom-fit" title="전체가 보이게 맞춤">⤢ 맞춤</button>
+        <button type="button" id="touch-select" class="touch-only" title="선택 모드: 끌어서 여러 폴더 선택, 누르면 선택에 더하기·빼기" aria-pressed="false">⬚ 선택</button>
       </div>
     </div>
 

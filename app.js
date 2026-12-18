@@ -16,8 +16,10 @@
   const panelBody = $('#panel-body');
 
   let state = emptyState();
-  let selected = null; // { type: 'node' | 'link', id }
+  let selected = null; // { type: 'node', id } | { type: 'multi', ids: Set } | { type: 'link', id }
   const blockEls = new Map();
+  const MOVE_KIDS_KEY = 'directory-policy:move-with-children';
+  let moveWithChildren = localStorage.getItem(MOVE_KIDS_KEY) !== '0';
 
   function emptyState() {
     return { version: 1, nodes: [], links: [], view: { x: 80, y: 80, scale: 1 } };
@@ -55,6 +57,47 @@
   const linkById = (id) => state.links.find((l) => l.id === id);
   const childrenOf = (id) => { ensureIndex(); return kidsIndex.get(id) || []; };
   const displayName = (n) => (n && n.name.trim()) || '(이름 없음)';
+
+  // 선택한 폴더 id 모음 (선 연결을 골랐거나 아무것도 안 골랐으면 빈 모음)
+  const NO_IDS = new Set();
+  function selIds() {
+    if (!selected) return NO_IDS;
+    if (selected.type === 'node') return new Set([selected.id]);
+    if (selected.type === 'multi') return selected.ids;
+    return NO_IDS;
+  }
+  const isSel = (id) => !!selected &&
+    ((selected.type === 'node' && selected.id === id) || (selected.type === 'multi' && selected.ids.has(id)));
+
+  // 폴더들과 그 하위 폴더 전부
+  function withDescendants(ids) {
+    const out = new Set(ids);
+    const stack = [...out];
+    while (stack.length) {
+      const cur = stack.pop();
+      for (const ch of childrenOf(cur)) if (!out.has(ch.id)) { out.add(ch.id); stack.push(ch.id); }
+    }
+    return out;
+  }
+  // 모음 안에서 상위 폴더가 함께 선택되지 않은 폴더만 (가장 위쪽 폴더들)
+  function topLevel(ids) {
+    const set = ids instanceof Set ? ids : new Set(ids);
+    const out = [];
+    for (const id of set) {
+      let n = byId(id);
+      if (!n) continue;
+      const seen = new Set([id]);
+      let top = true;
+      while (n.parentId && !seen.has(n.parentId)) {
+        if (set.has(n.parentId)) { top = false; break; }
+        seen.add(n.parentId);
+        n = byId(n.parentId);
+        if (!n) break;
+      }
+      if (top) out.push(id);
+    }
+    return out;
+  }
 
   function descendants(id) {
     const out = new Set();
@@ -222,7 +265,7 @@
     el.className = 'block';
     el.dataset.id = n.id;
     fillBlock(el, n);
-    if (selected && selected.type === 'node' && selected.id === n.id) el.classList.add('selected');
+    if (isSel(n.id)) el.classList.add('selected');
     parent.appendChild(el);
     blockEls.set(n.id, el);
   }
@@ -231,7 +274,7 @@
     if (!el) return;
     el.remove();
     blockEls.delete(id);
-    if (selEl === el) selEl = null;
+    selEls.delete(el);
     for (const k of Object.keys(highlighted)) if (highlighted[k] === id) highlighted[k] = null;
   }
 
@@ -260,12 +303,13 @@
     applySelectionClass();
     renderEdges();
     drawOverview();
+    drawMinimap();
   }
 
   function render() {
     for (const id of [...blockEls.keys()]) unmount(id);
     blocksLayer.innerHTML = '';
-    selEl = null;
+    selEls = new Set();
     canvas.classList.toggle('many', state.nodes.length > 800);
     applyView();
     refresh();
@@ -347,13 +391,87 @@
       }
     }
     // 선택 표시
-    if (selected && selected.type === 'node' && byId(selected.id)) {
-      const b = box(selected.id);
-      ctx.strokeStyle = byId(selected.id).color;
-      ctx.lineWidth = 3 * px;
+    ctx.lineWidth = 3 * px;
+    for (const id of selIds()) {
+      const n = byId(id);
+      if (!n) continue;
+      const b = box(id);
+      if (!boxIn(b, r)) continue;
+      ctx.strokeStyle = n.color;
       ctx.strokeRect(b.x - 4 * px, b.y - 4 * px, b.w + 8 * px, b.h + 8 * px);
     }
   }
+
+  // ---------- 미니맵 (왼쪽 위) ----------
+  const minimap = $('#minimap');
+  let mmMap = null; // 미니맵 좌표 = 세계 좌표 * k + (ox, oy)
+  function drawMinimap() {
+    const show = state.nodes.length > 0;
+    minimap.classList.toggle('show', show);
+    if (!show) { mmMap = null; return; }
+    const w = minimap.clientWidth;
+    const h = minimap.clientHeight;
+    if (!w || !h) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.round(w * dpr);
+    const ch = Math.round(h * dpr);
+    if (minimap.width !== cw || minimap.height !== ch) { minimap.width = cw; minimap.height = ch; }
+    const ctx = minimap.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const b = bounds();
+    const vr = viewRect(0);
+    // 축척은 폴더 범위(+여백)로만 정함: 화면을 옮겨도 미니맵이 흔들리지 않아 같은 곳을 누르면 같은 곳으로 감
+    const m = Math.max(b.w, b.h) * 0.08 + 40;
+    const x1 = b.minX - m;
+    const y1 = b.minY - m;
+    const x2 = b.maxX + m;
+    const y2 = b.maxY + m;
+    const pad = 6;
+    const k = Math.min((w - pad * 2) / Math.max(x2 - x1, 1), (h - pad * 2) / Math.max(y2 - y1, 1));
+    const ox = (w - (x2 - x1) * k) / 2 - x1 * k;
+    const oy = (h - (y2 - y1) * k) / 2 - y1 * k;
+    mmMap = { k, ox, oy };
+    const sel = selIds();
+    for (const n of state.nodes) {
+      ctx.fillStyle = sel.has(n.id) ? '#1f2937' : n.color;
+      ctx.fillRect(n.x * k + ox, n.y * k + oy, Math.max(1.5, NODE_W * k), Math.max(1.5, blockHeight(n) * k));
+    }
+    const rx = vr.x1 * k + ox;
+    const ry = vr.y1 * k + oy;
+    const rw = (vr.x2 - vr.x1) * k;
+    const rh = (vr.y2 - vr.y1) * k;
+    ctx.fillStyle = 'rgba(79, 124, 255, .12)';
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeStyle = '#4f7cff';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(rx, ry, rw, rh);
+  }
+  // 미니맵의 한 점이 화면 가운데 오도록 이동
+  function minimapJump(e) {
+    if (!mmMap) return;
+    const r = minimap.getBoundingClientRect();
+    const wx = (e.clientX - r.left - mmMap.ox) / mmMap.k;
+    const wy = (e.clientY - r.top - mmMap.oy) / mmMap.k;
+    const v = state.view;
+    v.x = viewW / 2 - wx * v.scale;
+    v.y = viewH / 2 - wy * v.scale;
+    applyView();
+  }
+  let mmDrag = false;
+  minimap.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && (e.button !== 0 || spaceDown)) return; // 화면 이동은 캔버스가 처리
+    e.stopPropagation();
+    e.preventDefault();
+    if (drag) return;
+    mmDrag = true;
+    try { minimap.setPointerCapture(e.pointerId); } catch (_) { /* 무시 */ }
+    minimapJump(e);
+  });
+  minimap.addEventListener('pointermove', (e) => { if (mmDrag) minimapJump(e); });
+  const mmEnd = (e) => { e.stopPropagation(); if (mmDrag) { mmDrag = false; save(); } };
+  minimap.addEventListener('pointerup', mmEnd);
+  minimap.addEventListener('pointercancel', mmEnd);
 
   // 축소 보기에서 클릭한 곳의 폴더
   function nodeAt(wx, wy) {
@@ -407,13 +525,18 @@
     drawOverview();
   }
 
-  let selEl = null;
+  let selEls = new Set();
   function applySelectionClass() {
-    if (selEl && !selEl.isConnected) selEl = null;
-    const want = selected && selected.type === 'node' ? blockEls.get(selected.id) || null : null;
-    if (selEl && selEl !== want) selEl.classList.remove('selected');
-    if (want) want.classList.add('selected');
-    selEl = want;
+    const next = new Set();
+    const ids = selIds();
+    if (ids.size > blockEls.size) {
+      for (const [id, e] of blockEls) if (ids.has(id)) next.add(e);
+    } else {
+      for (const id of ids) { const e = blockEls.get(id); if (e) next.add(e); }
+    }
+    for (const e of selEls) if (!next.has(e)) e.classList.remove('selected');
+    for (const e of next) e.classList.add('selected');
+    selEls = next;
   }
 
   function box(id) {
@@ -542,13 +665,21 @@
   function startDragLayer(d) {
     const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
     edgesSvg.appendChild(g);
+    // 묶음 안쪽 선은 레이어와 함께 옮기고, 묶음 경계에 걸친 선(boundary)은 끄는 동안 다시 계산
+    d.boundary = [];
     for (const sid of d.sub) {
       const el = blockEls.get(sid);
       if (el) dragLayer.appendChild(el);
-      if (sid !== d.id) {
-        const p = treeEdgeEls.get(sid);
-        if (p) g.appendChild(p);
+      const n = byId(sid);
+      if (n && n.parentId) {
+        if (d.sub.has(n.parentId)) {
+          const p = treeEdgeEls.get(sid);
+          if (p) g.appendChild(p);
+        } else {
+          d.boundary.push(sid);
+        }
       }
+      for (const k of childrenOf(sid)) if (!d.sub.has(k.id)) d.boundary.push(k.id);
     }
     d.crossLinks = [];
     for (const l of state.links) {
@@ -568,10 +699,11 @@
     dragLayer.style.transform = `translate(${dx}px, ${dy}px)`;
     d.g.setAttribute('transform', `translate(${dx},${dy})`);
     // 묶음 바깥과 이어진 선만 다시 계산
-    const n = byId(d.id);
-    if (n && n.parentId && byId(n.parentId)) {
-      const p = treeEdgeEls.get(d.id);
-      if (p) p.setAttribute('d', pathD(curve(box(n.parentId), box(d.id))));
+    for (const cid of d.boundary) {
+      const p = treeEdgeEls.get(cid);
+      if (!p) continue;
+      const c = byId(cid);
+      if (c && c.parentId && byId(c.parentId)) p.setAttribute('d', pathD(curve(box(c.parentId), box(cid))));
     }
     for (const l of d.crossLinks) updateLinkEl(l);
   }
@@ -604,7 +736,7 @@
         el.style.top = d.orig.get(sid).y + 'px';
       }
       // 묶음 안쪽 선 (상위도 묶음 안에 있을 때)
-      if (sid !== d.id && n.parentId && d.sub.has(n.parentId) && !treeEdgeEls.has(sid) && blockEls.has(sid)) {
+      if (n.parentId && d.sub.has(n.parentId) && !treeEdgeEls.has(sid) && blockEls.has(sid)) {
         const p = byId(n.parentId);
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         path.setAttribute('class', 'edge tree');
@@ -723,6 +855,75 @@
     save();
   }
 
+  // ================= 되돌리기 / 다시 하기 =================
+  // 바꾸기 직전의 폴더·연결을 문자열로 보관 (화면 위치·확대는 제외)
+  const HISTORY_MAX = 100;
+  const HISTORY_CHARS = 60 * 1024 * 1024;
+  const undoStack = [];
+  const redoStack = [];
+  const snapshot = () => JSON.stringify({ nodes: state.nodes, links: state.links });
+  function trimHistory(stack) {
+    let total = stack.reduce((a, x) => a + x.length, 0);
+    while (stack.length > 1 && (stack.length > HISTORY_MAX || total > HISTORY_CHARS)) total -= stack.shift().length;
+  }
+  function checkpoint() {
+    let snap;
+    try {
+      snap = snapshot();
+    } catch (_) {
+      return; // 너무 커서 보관하지 못하면 이번 단계는 되돌릴 수 없음
+    }
+    pushUndo(snap);
+  }
+  function pushUndo(snap) {
+    undoStack.push(snap);
+    redoStack.length = 0;
+    trimHistory(undoStack);
+    updateUndoButtons();
+  }
+  function restoreSnapshot(text) {
+    const d = JSON.parse(text);
+    state.nodes = d.nodes;
+    state.links = d.links;
+    touchStructure();
+    tempLink = null;
+    // 남아 있는 것만 계속 선택
+    if (selected && selected.type === 'link' && !linkById(selected.id)) selected = null;
+    else if (selected && selected.type !== 'link') {
+      const ids = new Set([...selIds()].filter((id) => byId(id)));
+      selected = ids.size > 1 ? { type: 'multi', ids } : ids.size ? { type: 'node', id: [...ids][0] } : null;
+    }
+    render();
+    renderPanel();
+    save();
+  }
+  function undo() {
+    if (drag || !undoStack.length) return;
+    redoStack.push(snapshot());
+    trimHistory(redoStack);
+    restoreSnapshot(undoStack.pop());
+    updateUndoButtons();
+    toast('되돌렸어요.');
+  }
+  function redo() {
+    if (drag || !redoStack.length) return;
+    undoStack.push(snapshot());
+    trimHistory(undoStack);
+    restoreSnapshot(redoStack.pop());
+    updateUndoButtons();
+    toast('다시 실행했어요.');
+  }
+  function updateUndoButtons() {
+    $('#btn-undo').disabled = !undoStack.length;
+    $('#btn-redo').disabled = !redoStack.length;
+  }
+  // 입력창 하나를 고치는 동안(포커스가 머무는 동안)은 한 단계로 묶음
+  function editCheckpoint(input) {
+    let done = false;
+    input.addEventListener('focus', () => { done = false; });
+    return () => { if (!done) { done = true; checkpoint(); } };
+  }
+
   // ================= 폴더 / 연결 조작 =================
   function addNode(opts = {}) {
     const n = {
@@ -753,6 +954,7 @@
   }
 
   function addRootAt(x, y) {
+    checkpoint();
     const n = addNode({ x: x - NODE_W / 2, y: y - 30 });
     render();
     select({ type: 'node', id: n.id }, true);
@@ -762,6 +964,7 @@
   function addChild(pid) {
     const p = byId(pid);
     if (!p) return;
+    checkpoint();
     const pos = nextChildPos(p);
     const n = addNode({ parentId: pid, color: p.color, x: pos.x, y: pos.y });
     render();
@@ -781,54 +984,111 @@
     }
   }
 
-  function attach(id, targetId) {
+  // 폴더 하나만 옮김 (하위 폴더는 제자리)
+  function moveOne(id, dx, dy) {
     const n = byId(id);
+    n.x = Math.round(n.x + dx);
+    n.y = Math.round(n.y + dy);
+    const el = blockEls.get(id);
+    if (el) { el.style.left = n.x + 'px'; el.style.top = n.y + 'px'; }
+  }
+  // '하위 폴더 함께 이동' 설정에 따라 옮김
+  const moveByOption = (id, dx, dy) => (moveWithChildren ? moveSubtree(id, dx, dy) : moveOne(id, dx, dy));
+
+  // 끌어 놓은 폴더들(group)을 targetId 폴더의 하위로 붙임. 되돌리기 지점은 끌기 시작할 때 만듦
+  function attachMany(group, targetId) {
     const t = byId(targetId);
-    if (!n || !t || id === targetId) return;
-    if (descendants(id).has(targetId)) {
-      toast('자기 하위 폴더 안으로는 넣을 수 없어요.');
-      save();
-      return;
+    if (!t) { save(); return; }
+    const roots = topLevel(group).filter((id) => id !== targetId);
+    const done = [];
+    let blocked = 0;
+    for (const id of roots) {
+      const n = byId(id);
+      if (!n) continue;
+      if (descendants(id).has(targetId)) { blocked++; continue; }
+      if (n.parentId === targetId) continue; // 이미 하위 폴더: 놓은 위치를 그대로 유지
+      n.parentId = targetId;
+      touchStructure();
+      const pos = nextChildPos(t, id);
+      moveByOption(id, pos.x - n.x, pos.y - n.y);
+      done.push(n);
     }
-    if (n.parentId === targetId) {
-      // 이미 하위 폴더: 놓은 위치를 그대로 유지
-      save();
-      return;
-    }
-    n.parentId = targetId;
-    touchStructure();
-    const pos = nextChildPos(t, id);
-    moveSubtree(id, pos.x - n.x, pos.y - n.y);
     refresh();
     renderPanel();
     save();
-    toast(`'${displayName(n)}' → '${displayName(t)}' 의 하위 폴더로 붙였어요.`);
+    if (done.length === 1) toast(`'${displayName(done[0])}' → '${displayName(t)}' 의 하위 폴더로 붙였어요.`);
+    else if (done.length > 1) toast(`폴더 ${done.length.toLocaleString('ko-KR')}개를 '${displayName(t)}' 의 하위 폴더로 붙였어요.`);
+    else if (blocked) toast('자기 하위 폴더 안으로는 넣을 수 없어요.');
   }
 
   function detach(id) {
     const n = byId(id);
     if (!n || !n.parentId) return;
+    checkpoint();
     n.parentId = null;
     touchStructure();
-    moveSubtree(id, 30, 30);
+    moveByOption(id, 30, 30);
     refresh();
     renderPanel();
     save();
     toast('상위 연결을 해제했어요.');
   }
 
-  function deleteNode(id) {
-    const n = byId(id);
-    if (!n) return;
-    const sub = descendants(id);
-    if (sub.size && !confirm(`'${displayName(n)}' 와(과) 하위 폴더 ${sub.size}개를 모두 삭제할까요?`)) return;
-    sub.add(id);
-    state.nodes = state.nodes.filter((x) => !sub.has(x.id));
-    state.links = state.links.filter((l) => !sub.has(l.from) && !sub.has(l.to));
+  // 폴더들을 하위 폴더까지 모두 삭제
+  function deleteNodes(ids) {
+    const list = [...ids].filter((id) => byId(id));
+    if (!list.length) return;
+    const all = withDescendants(list);
+    const extra = all.size - list.length;
+    const f = (x) => x.toLocaleString('ko-KR');
+    let msg = null;
+    if (list.length === 1 && extra) msg = `'${displayName(byId(list[0]))}' 와(과) 하위 폴더 ${f(extra)}개를 모두 삭제할까요?`;
+    else if (list.length > 1) msg = `선택한 폴더 ${f(list.length)}개${extra ? `와 그 하위 폴더 ${f(extra)}개` : ''}를 삭제할까요?`;
+    if (msg && !confirm(msg)) return;
+    checkpoint();
+    state.nodes = state.nodes.filter((x) => !all.has(x.id));
+    state.links = state.links.filter((l) => !all.has(l.from) && !all.has(l.to));
     selected = null;
     render();
     renderPanel();
     save();
+    if (all.size > 1) toast(`폴더 ${f(all.size)}개를 삭제했어요. (Ctrl+Z로 되돌리기)`);
+  }
+  const deleteNode = (id) => deleteNodes([id]);
+
+  // 폴더들을 복제. '하위 폴더 함께 이동'이 켜져 있으면 하위 폴더와 안쪽 선 연결까지 복제
+  function duplicateNodes(ids) {
+    const base = [...ids].filter((id) => byId(id));
+    if (!base.length) return;
+    const set = moveWithChildren ? withDescendants(base) : new Set(base);
+    if (state.nodes.length + set.size > CANVAS_MAX_NODES) {
+      toast(`복제하면 폴더가 ${CANVAS_MAX_NODES.toLocaleString('ko-KR')}개를 넘어서 복제할 수 없어요.`);
+      return;
+    }
+    checkpoint();
+    const baseSet = new Set(base);
+    const map = new Map();
+    const order = state.nodes.filter((n) => set.has(n.id));
+    for (const n of order) map.set(n.id, uid('n'));
+    for (const n of order) {
+      state.nodes.push({
+        ...n,
+        id: map.get(n.id),
+        name: baseSet.has(n.id) ? `${n.name} 복사본`.slice(0, 120) : n.name,
+        attrs: n.attrs.map((a) => ({ ...a })),
+        x: n.x + 40,
+        y: n.y + 40,
+        parentId: n.parentId && map.has(n.parentId) ? map.get(n.parentId) : n.parentId,
+      });
+    }
+    for (const l of state.links.slice()) {
+      if (map.has(l.from) && map.has(l.to)) state.links.push({ ...l, id: uid('l'), from: map.get(l.from), to: map.get(l.to) });
+    }
+    touchStructure();
+    render();
+    selectNodes(new Set(base.map((id) => map.get(id))));
+    save();
+    toast(`폴더 ${order.length.toLocaleString('ko-KR')}개를 복제했어요.`);
   }
 
   function addLink(from, to) {
@@ -837,6 +1097,7 @@
       toast('이미 선으로 연결된 폴더예요.');
       return;
     }
+    checkpoint();
     const l = { id: uid('l'), from, to, label: '' };
     state.links.push(l);
     selected = null;
@@ -848,11 +1109,26 @@
   }
 
   function deleteLink(id) {
+    if (!linkById(id)) return;
+    checkpoint();
     state.links = state.links.filter((l) => l.id !== id);
     if (selected && selected.type === 'link' && selected.id === id) selected = null;
     renderEdges();
     renderPanel();
     save();
+  }
+
+  // 여러 폴더 선택 (하나면 한 폴더 선택으로)
+  function selectNodes(ids) {
+    const list = [...ids].filter((id) => byId(id));
+    if (!list.length) select(null);
+    else if (list.length === 1) select({ type: 'node', id: list[0] });
+    else select({ type: 'multi', ids: new Set(list) });
+  }
+  function toggleSelect(id) {
+    const ids = new Set(selIds());
+    if (ids.has(id)) ids.delete(id); else ids.add(id);
+    selectNodes(ids);
   }
 
   function select(s, focusName = false) {
@@ -865,6 +1141,7 @@
       setLinkSelected(nextLink, true);
     }
     drawOverview();
+    drawMinimap();
     renderPanel();
     if (focusName) {
       const input = $('#f-name');
@@ -907,6 +1184,11 @@
     panelBody.innerHTML = '';
     if (selected && selected.type === 'node' && byId(selected.id)) return renderNodePanel(byId(selected.id));
     if (selected && selected.type === 'link' && linkById(selected.id)) return renderLinkPanel(linkById(selected.id));
+    if (selected && selected.type === 'multi') {
+      const ids = [...selected.ids].filter((id) => byId(id));
+      if (ids.length > 1) { selected.ids = new Set(ids); return renderMultiPanel(ids); }
+      if (ids.length === 1) { selected = { type: 'node', id: ids[0] }; return renderNodePanel(byId(ids[0])); }
+    }
     selected = null;
     renderGuide();
   }
@@ -929,11 +1211,13 @@
 
     const nameIn = el('input', { class: 'input', id: 'f-name', type: 'text', placeholder: '예: 2026_계약서', maxlength: '120' });
     nameIn.value = n.name;
-    nameIn.addEventListener('input', () => { n.name = nameIn.value; updateBlock(n.id); refreshPath(); save(); });
+    const cpName = editCheckpoint(nameIn);
+    nameIn.addEventListener('input', () => { cpName(); n.name = nameIn.value; updateBlock(n.id); refreshPath(); save(); });
 
     const ownerIn = el('input', { class: 'input', id: 'f-owner', type: 'text', placeholder: '예: 김OO / 인프라팀', maxlength: '120' });
     ownerIn.value = n.owner;
-    ownerIn.addEventListener('input', () => { n.owner = ownerIn.value; updateBlock(n.id); save(); });
+    const cpOwner = editCheckpoint(ownerIn);
+    ownerIn.addEventListener('input', () => { cpOwner(); n.owner = ownerIn.value; updateBlock(n.id); save(); });
 
     // 색상
     const sw = el('div', { class: 'swatches' });
@@ -944,12 +1228,13 @@
         style: `background:${c}`,
         title: c,
         'aria-label': '색상 ' + c,
-        onclick: () => { n.color = c; updateBlock(n.id); renderPanel(); save(); },
+        onclick: () => { if (n.color === c) return; checkpoint(); n.color = c; updateBlock(n.id); renderPanel(); save(); },
       }));
     }
     const custom = el('input', { class: 'swatch-custom', type: 'color', title: '직접 고르기', 'aria-label': '색상 직접 고르기' });
     custom.value = n.color;
-    custom.addEventListener('input', () => { n.color = custom.value; updateBlock(n.id); save(); });
+    const cpColor = editCheckpoint(custom);
+    custom.addEventListener('input', () => { cpColor(); n.color = custom.value; updateBlock(n.id); save(); });
     custom.addEventListener('change', () => renderPanel());
     sw.append(custom);
 
@@ -958,19 +1243,22 @@
     n.attrs.forEach((a, i) => {
       const k = el('input', { class: 'input k-in', type: 'text', placeholder: '키 (예: 권한)', 'aria-label': '속성 키' });
       k.value = a.key;
-      k.addEventListener('input', () => { a.key = k.value; updateBlock(n.id); save(); });
+      const cpK = editCheckpoint(k);
+      k.addEventListener('input', () => { cpK(); a.key = k.value; updateBlock(n.id); save(); });
       const v = el('input', { class: 'input v-in', type: 'text', placeholder: '값 (예: 읽기 전용)', 'aria-label': '속성 값' });
       v.value = a.value;
-      v.addEventListener('input', () => { a.value = v.value; updateBlock(n.id); save(); });
+      const cpV = editCheckpoint(v);
+      v.addEventListener('input', () => { cpV(); a.value = v.value; updateBlock(n.id); save(); });
       const del = el('button', {
         class: 'icon-btn', type: 'button', title: '속성 삭제', 'aria-label': '속성 삭제', text: '×',
-        onclick: () => { n.attrs.splice(i, 1); updateBlock(n.id); renderPanel(); save(); },
+        onclick: () => { checkpoint(); n.attrs.splice(i, 1); updateBlock(n.id); renderPanel(); save(); },
       });
       attrBox.append(el('div', { class: 'attr-row' }, k, v, del));
     });
     const addAttr = el('button', {
       class: 'btn small', type: 'button', text: '＋ 속성 추가',
       onclick: () => {
+        checkpoint();
         n.attrs.push({ key: '', value: '' });
         updateBlock(n.id);
         renderPanel();
@@ -1016,8 +1304,118 @@
       rel,
       el('div', { class: 'actions' },
         el('button', { class: 'btn', type: 'button', text: '＋ 하위 폴더', onclick: () => addChild(n.id) }),
+        el('button', { class: 'btn', type: 'button', text: '⧉ 복제', title: '복제 (Ctrl+D)', onclick: () => duplicateNodes([n.id]) }),
+        kids.length ? el('button', {
+          class: 'btn', type: 'button', text: '하위 폴더까지 선택', title: '이 폴더와 하위 폴더를 모두 선택 (이름 일괄 변경 등)',
+          onclick: () => selectNodes(withDescendants([n.id])),
+        }) : null,
         el('button', { class: 'btn danger', type: 'button', text: '폴더 삭제', onclick: () => deleteNode(n.id) })),
     );
+  }
+
+  // 여러 폴더를 골랐을 때: 일괄 복제·삭제·이름 바꾸기
+  function renderMultiPanel(ids) {
+    const f = (x) => x.toLocaleString('ko-KR');
+    const names = ids.slice(0, 8).map((id) => displayName(byId(id))).join(', ') + (ids.length > 8 ? ` 외 ${f(ids.length - 8)}개` : '');
+
+    const mode = el('select', { class: 'input', id: 'rn-mode', 'aria-label': '이름 바꾸는 방법' },
+      el('option', { value: 'prefix', text: '앞에 붙이기 (접두어)' }),
+      el('option', { value: 'suffix', text: '뒤에 붙이기 (접미어)' }),
+      el('option', { value: 'replace', text: '찾아 바꾸기' }),
+      el('option', { value: 'pattern', text: '새 이름으로 (번호 매기기)' }));
+    const textA = el('input', { class: 'input', id: 'rn-a', type: 'text', maxlength: '120' });
+    const labelA = el('span');
+    const textB = el('input', { class: 'input', id: 'rn-b', type: 'text', maxlength: '120', placeholder: '바꿀 글자 (비우면 지움)' });
+    const fieldB = el('label', { class: 'field' }, el('span', { text: '바꿀 글자' }), textB);
+    const start = el('input', { class: 'input', id: 'rn-start', type: 'number', value: '1', min: '0', inputmode: 'numeric' });
+    const fieldStart = el('label', { class: 'field' }, el('span', { text: '시작 번호' }), start);
+    const withKids = el('input', { type: 'checkbox', id: 'rn-kids' });
+    const preview = el('ul', { class: 'rn-preview', 'aria-live': 'polite' });
+    const err = el('p', { class: 'tree-error' });
+
+    const targets = () => {
+      const set = withKids.checked ? withDescendants(ids) : new Set(ids);
+      // 번호는 화면에서 위→아래, 왼쪽→오른쪽 순서로
+      return state.nodes.filter((n) => set.has(n.id)).sort((a, b) => a.y - b.y || a.x - b.x);
+    };
+    const newName = (n, i) => {
+      const a = textA.value;
+      switch (mode.value) {
+        case 'prefix': return a + n.name;
+        case 'suffix': return n.name + a;
+        case 'replace': return a ? n.name.split(a).join(textB.value) : n.name;
+        default: {
+          const s0 = parseInt(start.value, 10);
+          const num = (Number.isFinite(s0) ? s0 : 1) + i;
+          return a.replace(/\{n(?::(\d{1,2}))?\}/g, (_, w) => String(num).padStart(w ? +w : 0, '0')).split('{name}').join(n.name);
+        }
+      }
+    };
+    const update = () => {
+      const m = mode.value;
+      labelA.textContent = { prefix: '앞에 붙일 글자', suffix: '뒤에 붙일 글자', replace: '찾을 글자', pattern: '새 이름' }[m];
+      textA.placeholder = { prefix: '예: 2026_', suffix: '예: _백업', replace: '예: 임시', pattern: '예: 프로젝트_{n:2} 또는 {name}_{n}' }[m];
+      fieldB.hidden = m !== 'replace';
+      fieldStart.hidden = m !== 'pattern';
+      err.textContent = '';
+      preview.innerHTML = '';
+      const list = targets();
+      let changed = 0;
+      list.forEach((n, i) => {
+        const nn = newName(n, i).slice(0, 120);
+        if (nn !== n.name) changed++;
+        if (i < 6) preview.append(el('li', {}, el('span', { class: 'old', text: displayName(n) }), document.createTextNode(' → '), el('b', { text: nn.trim() || '(이름 없음)' })));
+      });
+      if (list.length > 6) preview.append(el('li', { class: 'muted', text: `… 외 ${f(list.length - 6)}개` }));
+      apply.textContent = `이름 바꾸기 (${f(changed)}개)`;
+      apply.disabled = !changed;
+    };
+    const apply = el('button', {
+      class: 'btn primary', type: 'button',
+      onclick: () => {
+        if (!textA.value && mode.value !== 'replace') { err.textContent = '글자를 입력해 주세요.'; return; }
+        if (!textA.value) { err.textContent = '찾을 글자를 입력해 주세요.'; return; }
+        const list = targets();
+        const next = list.map((n, i) => newName(n, i).slice(0, 120));
+        const changed = list.filter((n, i) => next[i] !== n.name).length;
+        if (!changed) return;
+        checkpoint();
+        list.forEach((n, i) => {
+          if (next[i] === n.name) return;
+          n.name = next[i];
+          const be = blockEls.get(n.id);
+          if (be) fillBlock(be, n);
+        });
+        applySelectionClass();
+        drawOverview();
+        save();
+        renderPanel();
+        toast(`폴더 ${f(changed)}개의 이름을 바꿨어요.`);
+      },
+    });
+    for (const x of [mode, withKids]) x.addEventListener('change', update);
+    for (const x of [textA, textB, start]) x.addEventListener('input', update);
+
+    panelBody.append(
+      el('h2', {}, el('span', { text: '🗂️' }), el('span', { text: `폴더 ${f(ids.length)}개 선택` })),
+      el('p', { class: 'hint', text: names }),
+      el('div', { class: 'actions' },
+        el('button', { class: 'btn', type: 'button', text: '⧉ 복제', title: '복제 (Ctrl+D)', onclick: () => duplicateNodes(ids) }),
+        el('button', { class: 'btn danger', type: 'button', text: '삭제', title: '삭제 (Delete)', onclick: () => deleteNodes(ids) }),
+        el('button', { class: 'btn', type: 'button', text: '선택 해제', onclick: () => select(null) })),
+      el('p', { class: 'hint', text: '선택한 블럭 하나를 끌면 함께 움직이고, 다른 블럭 위에 놓으면 모두 그 하위 폴더로 붙어요. Shift/Ctrl+클릭으로 선택을 더하거나 뺄 수 있어요.' }),
+      el('h3', { text: '이름 일괄 변경' }),
+      el('label', { class: 'field' }, el('span', { text: '방법' }), mode),
+      el('label', { class: 'field' }, labelA, textA),
+      fieldB,
+      fieldStart,
+      el('label', { class: 'check' }, withKids, document.createTextNode(' 하위 폴더 이름도 함께 바꾸기')),
+      el('p', { class: 'hint', text: '새 이름에서 {n}은 번호, {n:2}는 두 자리 번호(01, 02…), {name}은 원래 이름이에요.' }),
+      preview,
+      err,
+      el('div', { class: 'actions' }, apply),
+    );
+    update();
   }
 
   function renderLinkPanel(l) {
@@ -1025,7 +1423,8 @@
     const b = byId(l.to);
     const labelIn = el('input', { class: 'input', type: 'text', placeholder: '예: 백업 대상, 참조, 동기화', maxlength: '80' });
     labelIn.value = l.label;
-    labelIn.addEventListener('input', () => { l.label = labelIn.value; renderEdges(); save(); });
+    const cpLabel = editCheckpoint(labelIn);
+    labelIn.addEventListener('input', () => { cpLabel(); l.label = labelIn.value; renderEdges(); save(); });
     panelBody.append(
       el('h2', {}, el('span', { text: '🔗' }), el('span', { text: '선 연결' })),
       el('div', { class: 'rel' },
@@ -1036,7 +1435,7 @@
           el('button', { class: 'btn small', type: 'button', text: '선택', onclick: () => select({ type: 'node', id: b.id }) }))),
       el('label', { class: 'field', style: 'margin-top:12px' }, el('span', { text: '연결 설명' }), labelIn),
       el('div', { class: 'actions' },
-        el('button', { class: 'btn', type: 'button', text: '방향 바꾸기', onclick: () => { [l.from, l.to] = [l.to, l.from]; renderEdges(); renderPanel(); save(); } }),
+        el('button', { class: 'btn', type: 'button', text: '방향 바꾸기', onclick: () => { checkpoint(); [l.from, l.to] = [l.to, l.from]; renderEdges(); renderPanel(); save(); } }),
         el('button', { class: 'btn danger', type: 'button', text: '연결 삭제', onclick: () => deleteLink(l.id) })),
     );
   }
@@ -1050,14 +1449,19 @@
         <li><b>하위로 조립</b> — 블럭을 끌어 다른 블럭 <b>위에 놓으면</b> 그 폴더의 하위 폴더로 붙어요. 상위 폴더를 옮기면 하위도 함께 움직여요.</li>
         <li><b>선으로 연결</b> — 블럭 오른쪽의 <b>동그란 손잡이</b>를 끌어 다른 블럭에 놓으면 자유롭게 선으로 이어져요.</li>
         <li><b>속성 적기</b> — 블럭을 클릭하면 이 패널에서 이름, 담당자, 키:값 속성을 적을 수 있어요.</li>
-        <li><b>화면 이동</b> — 빈 곳을 끌면 이동, 마우스 휠이나 두 손가락으로 확대·축소.</li>
+        <li><b>여러 개 선택</b> — 빈 곳을 <b>왼쪽 버튼으로 끌면</b> 사각형 안의 폴더가 선택돼요. <kbd>Shift</kbd>/<kbd>Ctrl</kbd>+클릭으로 더하거나 빼고, 선택한 블럭을 끌면 함께 움직여요. 터치 기기는 아래 <b>⬚ 선택</b> 모드를 켜고 끌거나 눌러요.</li>
+        <li><b>화면 이동</b> — <b>오른쪽 버튼</b>(또는 휠 버튼, <kbd>Space</kbd>+끌기)으로 끌면 블럭 위에서도 이동. 터치는 한 손가락으로 끌기. 휠이나 두 손가락으로 확대·축소, 왼쪽 위 미니맵을 눌러 바로 이동.</li>
+        <li><b>하위 폴더 함께 이동</b> — 상단 설정을 끄면 선택한 블럭만 움직여요. (상하위 관계는 그대로)</li>
       </ol>
       <h3>단축키</h3>
       <ul>
+        <li><kbd>Ctrl</kbd>+<kbd>Z</kbd> 되돌리기 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> (<kbd>Ctrl</kbd>+<kbd>Y</kbd>) 다시 하기</li>
+        <li><kbd>Ctrl</kbd>+<kbd>A</kbd> 모두 선택 · <kbd>Ctrl</kbd>+<kbd>D</kbd> 선택한 폴더 복제</li>
         <li><kbd>Tab</kbd> 선택한 폴더에 하위 폴더 추가</li>
         <li><kbd>Delete</kbd> 선택한 폴더/연결 삭제</li>
         <li><kbd>Esc</kbd> 선택 해제</li>
       </ul>
+      <p class="hint">Mac에서는 <kbd>Ctrl</kbd> 대신 <kbd>⌘</kbd>를 써요.</p>
       <h3>선 모양</h3>
       <div class="legend">
         <span><i></i> 상위 → 하위 폴더 (블럭 위에 놓아 조립)</span>
@@ -1095,6 +1499,14 @@
     return { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
   }
 
+  const marqueeEl = $('#marquee');
+  function drawMarquee(d) {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.min(d.sx, d.ex) - r.left;
+    const y = Math.min(d.sy, d.ey) - r.top;
+    marqueeEl.style.cssText = `display:block;left:${x}px;top:${y}px;width:${Math.abs(d.ex - d.sx)}px;height:${Math.abs(d.ey - d.sy)}px`;
+  }
+
   function endDrag(cancelled) {
     if (!drag) return;
     const d = drag;
@@ -1104,17 +1516,48 @@
       blockEls.get(d.id)?.classList.remove('dragging');
       stopDragLayer(d);
       setHighlight('drop-target', null);
-      if (cancelled) { save(); return; }
+      document.body.classList.remove('node-dragging');
+      if (cancelled) {
+        // 취소: 원래 자리로 되돌림 (되돌리기 기록은 건드리지 않음)
+        for (const [sid, o] of d.orig) {
+          const n = byId(sid);
+          if (!n) continue;
+          n.x = o.x; n.y = o.y;
+          const be = blockEls.get(sid);
+          if (be) { be.style.left = n.x + 'px'; be.style.top = n.y + 'px'; }
+        }
+        refresh();
+        save();
+        return;
+      }
+      if (d.moved && d.snap) pushUndo(d.snap); // 옮기기 전 상태를 되돌리기 지점으로 확정
       if (!d.moved) select({ type: 'node', id: d.id });
-      else if (d.target) attach(d.id, d.target);
+      else if (d.target) attachMany(d.group, d.target);
       else save();
+    } else if (d.type === 'marquee') {
+      marqueeEl.style.display = 'none';
+      if (cancelled) return;
+      if (!d.moved) {
+        // 클릭만 함: 축소 보기에서는 그 자리 폴더를, 아니면 선택 해제
+        const w = toWorld(d.sx, d.sy);
+        const hitNode = isOverview() ? nodeAt(w.x, w.y) : null;
+        if (d.add) { if (hitNode) toggleSelect(hitNode.id); else if (d.touch) select(null); }
+        else select(hitNode ? { type: 'node', id: hitNode.id } : null);
+        return;
+      }
+      const a = toWorld(d.sx, d.sy);
+      const b = toWorld(d.ex, d.ey);
+      const r = { x1: Math.min(a.x, b.x), y1: Math.min(a.y, b.y), x2: Math.max(a.x, b.x), y2: Math.max(a.y, b.y) };
+      const ids = d.add ? new Set(selIds()) : new Set();
+      for (const n of state.nodes) if (boxIn(box(n.id), r)) ids.add(n.id);
+      selectNodes(ids);
     } else if (d.type === 'link') {
       tempLink = null;
       setHighlight('link-target', null);
       if (!cancelled && d.target) addLink(d.from, d.target);
       else renderEdges();
     } else if (d.type === 'pan') {
-      if (!cancelled && !d.moved) {
+      if (!cancelled && !d.moved && !d.quiet) {
         let hitNode = null;
         if (isOverview()) {
           const w = toWorld(d.sx, d.sy);
@@ -1126,25 +1569,45 @@
     }
   }
 
+  // 끄는 폴더 묶음: 선택한 폴더들(group)과, 설정이 켜져 있으면 그 하위 폴더까지
+  function startNodeDrag(id, group, e) {
+    const sub = moveWithChildren ? withDescendants(group) : new Set(group);
+    const orig = new Map();
+    for (const sid of sub) { const n = byId(sid); orig.set(sid, { x: n.x, y: n.y }); }
+    return { type: 'node', id, group, sub, orig, sx: e.clientX, sy: e.clientY, moved: false, target: null };
+  }
+
+  let spaceDown = false;
+  let touchSelect = false; // 터치 기기의 선택 모드
+  const touchSelectBtn = $('#touch-select');
+  touchSelectBtn.addEventListener('click', () => {
+    touchSelect = !touchSelect;
+    touchSelectBtn.setAttribute('aria-pressed', String(touchSelect));
+    toast(touchSelect ? '선택 모드: 빈 곳을 끌면 여러 폴더를 고르고, 블럭을 누르면 선택에 더하거나 빼요.' : '선택 모드를 껐어요.');
+  });
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
     const t = e.target;
-    if (t.closest('.b-add') || t.closest('.zoom')) return;
+    const isMouse = e.pointerType === 'mouse';
+    // 오른쪽·가운데 버튼(또는 Space+왼쪽 버튼)으로 끌면 블럭·미니맵 위에서도 화면 이동
+    const panBtn = isMouse && (e.button === 2 || e.button === 1 || (e.button === 0 && spaceDown));
+    if (t.closest('.zoom') || (!panBtn && t.closest('.minimap'))) return;
+    if (isMouse && e.button !== 0 && !panBtn) return;
+    if (panBtn) {
+      e.preventDefault();
+      if (drag || pinch) return;
+      drag = { type: 'pan', sx: e.clientX, sy: e.clientY, vx: state.view.x, vy: state.view.y, moved: false, quiet: true };
+      canvas.classList.add('panning');
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* 무시 */ }
+      canvas.focus({ preventScroll: true });
+      return;
+    }
+    if (t.closest('.b-add')) return;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointers.size === 2) {
       // 두 손가락: 확대/축소로 전환
-      if (drag && drag.type === 'node') {
-        // 드래그 취소: 원래 위치로
-        for (const [sid, o] of drag.orig) {
-          const n = byId(sid);
-          n.x = o.x; n.y = o.y;
-          const be = blockEls.get(sid);
-          if (be) { be.style.left = n.x + 'px'; be.style.top = n.y + 'px'; }
-        }
-        updateEdgesFor(drag.sub);
-      }
-      endDrag(true);
+      endDrag(true); // 끌던 폴더는 원래 위치로
       for (const pid of pointers.keys()) {
         try { canvas.setPointerCapture(pid); } catch (_) { /* 이미 끝난 포인터 */ }
       }
@@ -1168,16 +1631,25 @@
       tempLink = { from: block.dataset.id, x: w.x, y: w.y };
     } else if (block) {
       const id = block.dataset.id;
-      const sub = descendants(id);
-      sub.add(id);
-      const orig = new Map();
-      for (const sid of sub) { const n = byId(sid); orig.set(sid, { x: n.x, y: n.y }); }
-      drag = { type: 'node', id, sub, orig, sx: e.clientX, sy: e.clientY, moved: false, target: null };
+      if (e.shiftKey || e.ctrlKey || e.metaKey || (touchSelect && !isMouse)) {
+        // Shift/Ctrl/⌘+클릭(터치는 선택 모드에서 누르기): 선택에 더하거나 빼기
+        pointers.delete(e.pointerId);
+        e.preventDefault();
+        canvas.focus({ preventScroll: true });
+        toggleSelect(id);
+        return;
+      }
+      const group = selected && selected.type === 'multi' && selected.ids.has(id) ? [...selected.ids].filter((x) => byId(x)) : [id];
+      drag = startNodeDrag(id, group, e);
     } else if (hit) {
       pointers.delete(e.pointerId);
       select({ type: 'link', id: hit.dataset.link });
       return;
+    } else if (isMouse || touchSelect) {
+      // 마우스(또는 터치 선택 모드)로 빈 곳을 끌면 사각형으로 여러 폴더 선택 (Shift/Ctrl·터치는 기존 선택에 더함)
+      drag = { type: 'marquee', sx: e.clientX, sy: e.clientY, ex: e.clientX, ey: e.clientY, moved: false, add: e.shiftKey || e.ctrlKey || e.metaKey || !isMouse, touch: !isMouse };
     } else {
+      // 터치·펜은 한 손가락으로 끌면 화면 이동
       drag = { type: 'pan', sx: e.clientX, sy: e.clientY, vx: state.view.x, vy: state.view.y, moved: false };
       canvas.classList.add('panning');
     }
@@ -1203,6 +1675,9 @@
       if (!drag.moved && Math.hypot(dxs, dys) < 4) return;
       if (!drag.moved) {
         drag.moved = true;
+        // 옮기기 전 상태를 보관해 두었다가 놓을 때 되돌리기 지점으로 확정
+        try { drag.snap = snapshot(); } catch (_) { drag.snap = null; }
+        document.body.classList.add('node-dragging');
         blockEls.get(drag.id)?.classList.add('dragging');
       }
       if (!drag.g) startDragLayer(drag);
@@ -1229,6 +1704,12 @@
       drag.target = blockAt(e.clientX, e.clientY, new Set([drag.from]));
       setHighlight('link-target', drag.target);
       updateTempEdge();
+    } else if (drag.type === 'marquee') {
+      drag.ex = e.clientX;
+      drag.ey = e.clientY;
+      if (!drag.moved && Math.hypot(drag.ex - drag.sx, drag.ey - drag.sy) < 4) return;
+      drag.moved = true;
+      drawMarquee(drag);
     } else if (drag.type === 'pan') {
       const dx = e.clientX - drag.sx;
       const dy = e.clientY - drag.sy;
@@ -1240,7 +1721,7 @@
   });
 
   function onPointerEnd(e, cancelled) {
-    pointers.delete(e.pointerId);
+    if (!pointers.delete(e.pointerId)) return; // 캔버스가 시작하지 않은 포인터(미니맵 등)
     if (pinch) {
       if (pointers.size < 2) { pinch = null; save(); }
       return;
@@ -1261,7 +1742,7 @@
   canvas.addEventListener('dblclick', (e) => {
     // 포인터 캡처 때문에 e.target이 캔버스로 바뀔 수 있으므로, 실제 좌표 아래 요소로 확인
     const under = document.elementsFromPoint(e.clientX, e.clientY);
-    if (under.some((u) => u.closest && (u.closest('.block') || u.closest('.zoom') || u.closest('.link-hit')))) return;
+    if (under.some((u) => u.closest && (u.closest('.block') || u.closest('.zoom') || u.closest('.link-hit') || u.closest('.minimap')))) return;
     if (isOverview()) {
       // 축소 보기: 더블클릭한 곳을 100%로 확대
       zoomAt(e.clientX, e.clientY, 1 / state.view.scale);
@@ -1270,6 +1751,12 @@
     const w = toWorld(e.clientX, e.clientY);
     addRootAt(w.x, w.y);
   });
+
+  // 캔버스는 화면 이동을 직접 계산하므로, 포커스 이동 등으로 브라우저가 스크롤하면 되돌림
+  canvas.addEventListener('scroll', () => { if (canvas.scrollLeft || canvas.scrollTop) { canvas.scrollLeft = 0; canvas.scrollTop = 0; } });
+
+  // 오른쪽 버튼은 화면 이동에 쓰므로 메뉴를 띄우지 않음
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -1280,10 +1767,29 @@
 
   document.addEventListener('keydown', (e) => {
     const active = document.activeElement;
-    const tag = active && active.tagName;
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+    // 글자를 입력하는 칸에서는 키를 그대로 둠 (체크박스·선택 상자는 단축키 사용 가능)
+    const typing = active && (active.isContentEditable || active.tagName === 'TEXTAREA' ||
+      (active.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'file'].includes(active.type)));
+    if (typing) {
       if (e.key === 'Escape') active.blur();
       return;
+    }
+    if (treeModal.open) return;
+    const onCanvas = active === document.body || active === canvas;
+    if (e.key === ' ' && onCanvas) {
+      // Space를 누른 채 끌면 화면 이동
+      e.preventDefault();
+      if (!e.repeat) { spaceDown = true; canvas.classList.add('space-pan'); }
+      return;
+    }
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (drag && ['z', 'y', 'd', 'a'].includes(k)) { e.preventDefault(); return; }
+      if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
+      if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); redo(); return; }
+      if (k === 'd') { e.preventDefault(); if (selIds().size) duplicateNodes(selIds()); return; }
+      if (k === 'a') { e.preventDefault(); selectNodes(state.nodes.map((n) => n.id)); return; }
     }
     // 버튼 등 다른 요소에 포커스가 있으면 키보드 기본 동작(Tab 이동 등)을 그대로 둠
     if (active && active !== document.body && active !== canvas) return;
@@ -1294,8 +1800,8 @@
     }
     if ((e.key === 'Delete' || e.key === 'Backspace') && selected) {
       e.preventDefault();
-      if (selected.type === 'node') deleteNode(selected.id);
-      else deleteLink(selected.id);
+      if (selected.type === 'link') deleteLink(selected.id);
+      else deleteNodes(selIds());
     } else if (e.key === 'Escape') {
       select(null);
     } else if (e.key === 'Tab' && selected && selected.type === 'node') {
@@ -1303,6 +1809,10 @@
       addChild(selected.id);
     }
   });
+
+  const endSpace = () => { spaceDown = false; canvas.classList.remove('space-pan'); };
+  document.addEventListener('keyup', (e) => { if (e.key === ' ') endSpace(); });
+  window.addEventListener('blur', endSpace);
 
   // ================= 템플릿 =================
   const A = (pairs) => pairs.map(([key, value]) => ({ key, value }));
@@ -1365,6 +1875,7 @@
   ];
 
   function applyTemplate(tpl) {
+    if (state.nodes.length) checkpoint(); // 빈 캔버스를 바꿀 때는 되돌릴 것이 없음
     state = emptyState();
     selected = null;
     if (tpl.tree) {
@@ -1435,10 +1946,12 @@
         if (parsed.kind === 'tree') {
           const roots = prepareTreeForCanvas(parsed.roots, CANVAS_MAX_NODES);
           if (!roots) return;
+          checkpoint();
           loadTree(roots, false);
           toast(`'${file.name}' 을(를) 불러왔어요. (폴더 ${state.nodes.length}개)`);
           return;
         }
+        checkpoint();
         state = parsed.state;
         selected = null;
         render();
@@ -1612,6 +2125,7 @@
   });
   $('#btn-layout').addEventListener('click', () => {
     if (!state.nodes.length) return;
+    checkpoint();
     layoutAll();
     fit();
     toast('트리 구조에 맞춰 정렬했어요.');
@@ -1627,6 +2141,15 @@
   $('#btn-clear').addEventListener('click', () => {
     if (state.nodes.length && !confirm('캔버스를 모두 비울까요? (필요하면 먼저 JSON으로 내보내 두세요.)')) return;
     applyTemplate(TEMPLATES.find((t) => t.id === 'empty'));
+  });
+  $('#btn-undo').addEventListener('click', undo);
+  $('#btn-redo').addEventListener('click', redo);
+  const moveKidsBox = $('#opt-move-kids');
+  moveKidsBox.checked = moveWithChildren;
+  moveKidsBox.addEventListener('change', () => {
+    moveWithChildren = moveKidsBox.checked;
+    try { localStorage.setItem(MOVE_KIDS_KEY, moveWithChildren ? '1' : '0'); } catch (_) { /* 저장 실패는 무시 */ }
+    toast(moveWithChildren ? '폴더를 옮기면 하위 폴더도 함께 움직여요.' : '선택한 폴더만 움직여요. (하위 폴더는 제자리, 상하위 관계는 유지)');
   });
   $('#zoom-in').addEventListener('click', () => zoomCenter(1.2));
   $('#zoom-out').addEventListener('click', () => zoomCenter(1 / 1.2));
@@ -2316,6 +2839,7 @@
     }
     if (!append && state.nodes.length && !confirm('현재 캔버스를 이 폴더 구조로 바꿀까요?\n(기존 내용을 남기려면 [기존 캔버스에 추가]를 체크하세요.)')) return;
     const before = state.nodes.length;
+    checkpoint();
     if (parsed.kind === 'tree') {
       loadTree(roots, append);
     } else if (append) {
@@ -2398,6 +2922,8 @@
       }
     } catch (_) { /* 손상된 저장 데이터는 무시하고 새로 시작 */ }
     applyTemplate(TEMPLATES[0]);
+    undoStack.length = 0; // 첫 예시는 되돌릴 대상이 아님
+    updateUndoButtons();
   }
 
   init();

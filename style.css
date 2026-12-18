@@ -104,13 +104,43 @@ body {
   flex: 1;
   overflow: hidden;
   touch-action: none;
-  cursor: grab;
+  cursor: default;
   outline: none;
   background-color: var(--bg);
   background-image: radial-gradient(circle, #cfd5e1 1.2px, transparent 1.3px);
   background-size: 24px 24px;
 }
-.canvas.panning { cursor: grabbing; }
+.canvas.panning, .canvas.space-pan.panning { cursor: grabbing; }
+.canvas.space-pan { cursor: grab; }
+
+/* 사각형으로 여러 폴더 선택 */
+.marquee {
+  position: absolute;
+  display: none;
+  border: 1px solid var(--accent);
+  background: rgba(79, 124, 255, .1);
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* 미니맵 (왼쪽 위) */
+.minimap {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 200px;
+  height: 130px;
+  display: none;
+  background: rgba(255, 255, 255, .94);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, .08);
+  cursor: pointer;
+  touch-action: none;
+  z-index: 4;
+}
+.minimap.show { display: block; }
 .canvas.panning .world { will-change: transform; }
 .block.probe { visibility: hidden; pointer-events: none; }
 
@@ -333,6 +363,9 @@ body {
   color: var(--ink);
 }
 .zoom button:last-child { border-right: 0; }
+.zoom .touch-only { display: none; }
+@media (hover: none) { .zoom .touch-only { display: block; } }
+.zoom button[aria-pressed="true"] { background: var(--accent); color: #fff; }
 .zoom button:hover { background: #f1f4f9; }
 #zoom-reset { min-width: 58px; font-variant-numeric: tabular-nums; }
 
@@ -607,4 +640,23 @@ body {
   }
   .panel-body { padding: 12px 14px; }
   .zoom { left: 8px; bottom: 8px; }
+  .minimap { top: 8px; left: 8px; width: 130px; height: 86px; }
 }
+
+/* ---------- 상단 설정·되돌리기 ---------- */
+.btn.icon { min-width: 34px; padding-left: 8px; padding-right: 8px; font-size: 16px; line-height: 1; }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.toggle { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; user-select: none; }
+.btn.toggle input { margin: 0; accent-color: var(--accent); }
+
+/* ---------- 이름 일괄 변경 미리보기 ---------- */
+.rn-preview { list-style: none; padding: 8px 10px; margin: 4px 0 0; background: #f7f9fc; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; }
+.rn-preview:empty { display: none; }
+.rn-preview li { padding: 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rn-preview .old { color: var(--muted); }
+.rn-preview .muted { color: var(--muted); }
+
+[hidden] { display: none !important; }
+
+/* 블럭을 끄는 동안 패널 조작 막기 (끌기와 다른 편집이 섞이지 않도록) */
+body.node-dragging .panel { pointer-events: none; }
