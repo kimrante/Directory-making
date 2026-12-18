@@ -4,7 +4,7 @@
   // ================= 기본 설정 =================
   const STORAGE_KEY = 'directory-policy:v1';
   const COLORS = ['#4f7cff', '#22a06b', '#e5a50a', '#e5484d', '#8e4ec6', '#0ea5b7', '#f76b15', '#6b7280'];
-  const NODE_W = 200;
+  const NODE_W = 160; // 블럭 너비 (작게 해서 한 화면에 많이 보이도록)
   const MIN_SCALE = 0.02; // 대형 구조도 한 화면에 볼 수 있도록 (많이 축소하면 축소 보기로 그림)
   const MAX_SCALE = 2.5;
 
@@ -280,7 +280,8 @@
   const heightCache = new Map(); // 보이는 속성 줄 수 → 블럭 높이
   const attrRows = (n) => n.attrs.reduce((c, a) => c + (a.key.trim() || a.value.trim() ? 1 : 0), 0);
   function blockHeight(n) {
-    const k = attrRows(n);
+    // 높이는 보이는 속성 줄 수와 담당자 유무로만 정해짐
+    const k = attrRows(n) * 2 + (n.owner.trim() ? 1 : 0);
     let h = heightCache.get(k);
     if (h == null) {
       const p = probe();
@@ -426,8 +427,8 @@
     ctx.globalAlpha = 1;
 
     // 블럭
-    const showText = v.scale * 15 >= 6; // 글자가 화면에서 6px 이상일 때만
-    ctx.font = `700 15px ${getComputedStyle(document.body).fontFamily}`;
+    const showText = v.scale * 13 >= 6; // 글자가 화면에서 6px 이상일 때만
+    ctx.font = `700 13px ${getComputedStyle(document.body).fontFamily}`;
     ctx.textBaseline = 'middle';
     ctx.lineWidth = px;
     for (const n of state.nodes) {
@@ -443,7 +444,7 @@
       if (showText) {
         const name = displayName(n);
         ctx.fillStyle = '#1f2937';
-        ctx.fillText(name.length > 18 ? name.slice(0, 17) + '…' : name, b.x + 16, b.y + 20);
+        ctx.fillText(name.length > 14 ? name.slice(0, 13) + '…' : name, b.x + 14, b.y + 15);
       }
     }
     // 선택 표시
@@ -551,23 +552,23 @@
       '<button class="b-add" type="button" title="하위 폴더 추가" aria-label="하위 폴더 추가">+</button>' +
       '<div class="b-handle" title="끌어서 다른 폴더와 선으로 연결"></div>';
     el.querySelector('.b-name').textContent = displayName(n);
-    const vi = visInfo();
-    const foldN = vi.folded.get(n.id);
-    if (foldN || vi.opened.has(n.id)) {
+    // 하위 폴더 개수 (누르면 접기·펼치기)
+    const kidsN = childrenOf(n.id).length;
+    if (kidsN) {
+      const foldN = visInfo().folded.get(n.id);
       const fb = document.createElement('button');
       fb.type = 'button';
       fb.className = 'b-fold' + (foldN ? '' : ' open');
-      fb.textContent = foldN ? `▸ ${foldN.toLocaleString('ko-KR')}` : '▾ 접기';
-      fb.title = foldN ? `접힌 하위 폴더 ${foldN.toLocaleString('ko-KR')}개 · 눌러서 펼치기` : '다시 접기';
-      el.appendChild(fb);
+      fb.textContent = `${foldN ? '▸' : '▾'} ${kidsN.toLocaleString('ko-KR')}`;
+      fb.title = foldN
+        ? `하위 폴더 ${kidsN.toLocaleString('ko-KR')}개 (접힌 폴더 전체 ${foldN.toLocaleString('ko-KR')}개) · 눌러서 펼치기`
+        : `하위 폴더 ${kidsN.toLocaleString('ko-KR')}개 · 눌러서 접기`;
+      el.querySelector('.b-head').appendChild(fb);
     }
+    // 담당자가 없으면 줄을 생략
     const owner = el.querySelector('.b-owner');
-    if (n.owner.trim()) {
-      owner.textContent = '👤 ' + n.owner.trim();
-    } else {
-      owner.textContent = '담당자 미지정';
-      owner.classList.add('empty');
-    }
+    if (n.owner.trim()) owner.textContent = '👤 ' + n.owner.trim();
+    else owner.remove();
     const ul = el.querySelector('.b-attrs');
     for (const a of n.attrs) {
       if (!a.key.trim() && !a.value.trim()) continue;
@@ -1107,14 +1108,14 @@
   function nextChildPos(parent, excludeId) {
     const pb = box(parent.id);
     const kids = childrenOf(parent.id).filter((k) => k.id !== excludeId);
-    const x = parent.x + pb.w + 70;
+    const x = parent.x + pb.w + 44;
     if (!kids.length) return { x, y: parent.y };
     let bottom = -Infinity;
     for (const k of kids) {
       const kb = box(k.id);
       bottom = Math.max(bottom, kb.y + kb.h);
     }
-    return { x, y: bottom + 20 };
+    return { x, y: bottom + 10 };
   }
 
   function addRootAt(x, y) {
@@ -1319,7 +1320,7 @@
 
   // 트리 구조에 맞춰 자동 정렬
   function layoutAll(roots = state.nodes.filter((n) => !n.parentId), startX = 0, startY = 0) {
-    const GAP_X = 70, GAP_Y = 18, ROOT_GAP = 50;
+    const GAP_X = 44, GAP_Y = 10, ROOT_GAP = 30;
     const visiting = new Set();
     const vi = visInfo();
     const foldedBefore = new Map();
@@ -2298,7 +2299,7 @@
         ctx.setLineDash([]);
       }
       // 글자: 화면에 보이는 위치 그대로 옮겨 그림
-      for (const t of blockEl.querySelectorAll('.b-icon, .b-name, .b-owner, .b-attrs .k, .b-attrs .v')) {
+      for (const t of blockEl.querySelectorAll('.b-icon, .b-name, .b-fold, .b-owner, .b-attrs .k, .b-attrs .v')) {
         const r = t.getBoundingClientRect();
         const cs = getComputedStyle(t);
         ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
@@ -2307,6 +2308,21 @@
         ctx.textBaseline = 'middle';
         const x = bx.x + (r.left - br.left) / s;
         const y = bx.y + (r.top - br.top + r.height / 2) / s;
+        if (t.classList.contains('b-fold')) {
+          // 하위 개수 배지: 배경·테두리도 그림
+          const w = r.width / s;
+          const h = r.height / s;
+          roundRectPath(ctx, x, y - h / 2, w, h, h / 2);
+          ctx.fillStyle = cs.backgroundColor;
+          ctx.fill();
+          ctx.strokeStyle = cs.borderTopColor;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = cs.color;
+          ctx.textAlign = 'center';
+          ctx.fillText(t.textContent, x + w / 2, y + 0.5);
+          continue;
+        }
         ctx.fillText(fitText(ctx, t.textContent, r.width / s + 1), x, y);
       }
     }
