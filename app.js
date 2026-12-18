@@ -22,7 +22,7 @@
   let moveWithChildren = localStorage.getItem(MOVE_KIDS_KEY) !== '0';
 
   function emptyState() {
-    return { version: 1, nodes: [], links: [], view: { x: 80, y: 80, scale: 1 } };
+    return { version: 1, nodes: [], links: [], view: { x: 80, y: 80, scale: 1, depth: 1, open: [], closed: [], fold: 2 } };
   }
 
   const uid = (p) => p + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
@@ -70,13 +70,13 @@
     ((selected.type === 'node' && selected.id === id) || (selected.type === 'multi' && selected.ids.has(id)));
 
   // ---------- 표시 깊이 (루트에서 N단계까지만 보이고 나머지는 접기) ----------
-  // state.view.depth: 0이면 전체, N이면 루트(1단계)부터 N단계까지.
+  // state.view.depth: 0이면 모두 펼침, N이면 루트(1단계)부터 N단계까지 (기본 1: 모두 접힘).
   // state.view.open: 깊이와 상관없이 하위 폴더를 펼쳐 둔 폴더 id
   // state.view.closed: 깊이와 상관없이 하위 폴더를 접어 둔 폴더 id (더블클릭)
   let visCache = null;
   function visInfo() {
     ensureIndex();
-    const depth = state.view.depth || 0;
+    const depth = curDepth();
     const open = state.view.open || [];
     const closed = state.view.closed || [];
     const key = `${depth}|${open.join(',')}|${closed.join(',')}|${idxVer}|${idxLen}`;
@@ -113,6 +113,7 @@
     visCache = { key, nodes: state.nodes, hidden, folded, opened, level };
     return visCache;
   }
+  const curDepth = () => (Number.isInteger(state.view.depth) ? state.view.depth : 1);
   const isHidden = (id) => visInfo().hidden.has(id);
   const visibleNodes = () => { const h = visInfo().hidden; return h.size ? state.nodes.filter((n) => !h.has(n.id)) : state.nodes; };
 
@@ -254,7 +255,9 @@
         x: Number.isFinite(+v.x) ? +v.x : 80,
         y: Number.isFinite(+v.y) ? +v.y : 80,
         scale: Number.isFinite(+v.scale) ? clamp(+v.scale, MIN_SCALE, MAX_SCALE) : 1,
-        depth: Number.isInteger(+v.depth) && +v.depth > 0 ? Math.min(+v.depth, 99) : 0,
+        // 기본은 모두 접힘(루트만). 예전 저장본(fold 없음)도 접힌 상태로 시작
+        depth: v.fold === 2 && Number.isInteger(+v.depth) && +v.depth >= 0 ? Math.min(+v.depth, 99) : 1,
+        fold: 2,
         open: Array.isArray(v.open) ? v.open.filter((id) => typeof id === 'string' && map.has(id)) : [],
         closed: Array.isArray(v.closed) ? v.closed.filter((id) => typeof id === 'string' && map.has(id)) : [],
       },
@@ -361,7 +364,7 @@
     blocksLayer.innerHTML = '';
     selEls = new Set();
     canvas.classList.toggle('many', state.nodes.length > 800);
-    depthSelect.value = String(state.view.depth || 0);
+    depthSelect.value = String(curDepth());
     applyView();
     refresh();
     $('#empty-hint').classList.toggle('show', state.nodes.length === 0);
@@ -935,11 +938,12 @@
     state.view.closed = [];
     depthSelect.value = String(depth);
     applyVisibility();
+    relayoutTrees(state.nodes.filter((n) => !n.parentId).map((n) => n.id));
     if (!quiet) {
       const f = visInfo().folded;
       let total = 0;
       for (const c of f.values()) total += c;
-      toast(depth ? `${depth}단계까지 보여요.${total ? ` 하위 폴더 ${total.toLocaleString('ko-KR')}개를 접었어요.` : ''}` : '모든 폴더를 보여요.');
+      toast(depth ? `${depth}단계까지 보여요.${total ? ` 하위 폴더 ${total.toLocaleString('ko-KR')}개를 접었어요.` : ''}` : '모든 폴더를 펼쳤어요.');
     }
   }
   // 폴더 하나의 하위를 접거나 펼침 (▸ 표시를 누르거나 블럭을 더블클릭)
@@ -949,9 +953,7 @@
     const open = new Set(state.view.open || []);
     const closed = new Set(state.view.closed || []);
     if (vi.folded.has(id)) {
-      // 펼치기: 직접 접어 둔 것이면 풀고, 깊이 때문에 접힌 것이면 펼쳐 둠
-      if (closed.has(id)) closed.delete(id);
-      else open.add(id);
+      expandOne(id, open, closed);
     } else if (open.has(id)) {
       // 깊이보다 깊은데 펼쳐 둔 폴더: 이 아래에서 펼쳐 둔 것까지 함께 정리
       for (const d of withDescendants([id])) open.delete(d);
@@ -961,22 +963,59 @@
     state.view.open = [...open];
     state.view.closed = [...closed];
     applyVisibility();
+    const r = rootOf(id);
+    if (r) relayoutTrees([r.id]);
   }
-  // 새로 만들거나 옮긴 폴더가 접혀 숨으면 보이도록 상위 폴더를 펼침
+  // 접거나 펼친 뒤 그 트리를 다시 정렬해 겹치지 않게 함 (최상위 폴더 위치는 그대로)
+  function rootOf(id) {
+    let n = byId(id);
+    const seen = new Set();
+    while (n && n.parentId && byId(n.parentId) && !seen.has(n.id)) { seen.add(n.id); n = byId(n.parentId); }
+    return n;
+  }
+  function relayoutTrees(rootIds) {
+    for (const rid of new Set(rootIds)) {
+      const r = byId(rid);
+      if (!r) continue;
+      const ox = r.x;
+      const oy = r.y;
+      layoutAll([r], ox, oy);
+      const dy = oy - r.y;
+      if (dy) for (const id of withDescendants([rid])) { const n = byId(id); n.y = Math.round(n.y + dy); }
+    }
+    render();
+    save();
+  }
+
+  // 한 계층만 펼침: 이 폴더의 바로 아래 폴더들은 접힌 채로 보임
+  function expandOne(id, open, closed) {
+    closed.delete(id);
+    open.add(id);
+    for (const k of childrenOf(id)) {
+      if (!childrenOf(k.id).length) continue;
+      open.delete(k.id);
+      closed.add(k.id);
+    }
+  }
+  // 새로 만들거나 옮긴 폴더가 접혀 숨으면 보이도록 위에서부터 한 계층씩 펼침
   function reveal(id) {
     if (!isHidden(id)) return false;
-    const open = new Set(state.view.open || []);
-    const closed = new Set(state.view.closed || []);
+    const chain = [];
     let n = byId(id);
     const seen = new Set();
     while (n && n.parentId && !seen.has(n.id)) {
       seen.add(n.id);
-      open.add(n.parentId);
-      closed.delete(n.parentId);
+      chain.unshift(n.parentId);
       n = byId(n.parentId);
     }
-    state.view.open = [...open];
-    state.view.closed = [...closed];
+    for (const pid of chain) {
+      if (!visInfo().folded.has(pid)) continue;
+      const open = new Set(state.view.open || []);
+      const closed = new Set(state.view.closed || []);
+      expandOne(pid, open, closed);
+      state.view.open = [...open];
+      state.view.closed = [...closed];
+    }
     return true;
   }
 
@@ -1600,7 +1639,7 @@
         <li><b>속성 적기</b> — 블럭을 클릭하면 이 패널에서 이름, 담당자, 키:값 속성을 적을 수 있어요.</li>
         <li><b>여러 개 선택</b> — 빈 곳을 <b>왼쪽 버튼으로 끌면</b> 사각형 안의 폴더가 선택돼요. <kbd>Shift</kbd>/<kbd>Ctrl</kbd>+클릭으로 더하거나 빼고, 선택한 블럭을 끌면 함께 움직여요. 터치 기기는 아래 <b>⬚ 선택</b> 모드를 켜고 끌거나 눌러요.</li>
         <li><b>화면 이동</b> — <b>오른쪽 버튼</b>(또는 휠 버튼, <kbd>Space</kbd>+끌기)으로 끌면 블럭 위에서도 이동. 터치는 한 손가락으로 끌기. 휠이나 두 손가락으로 확대·축소, 왼쪽 위 미니맵을 눌러 바로 이동.</li>
-        <li><b>접기·펼치기</b> — 블럭을 <b>더블클릭</b>하면 하위 폴더를 접거나 펼쳐요. 상단 <b>표시 깊이</b>로 루트에서 몇 단계까지만 보이게 할 수 있고, 접힌 폴더의 <b>▸ 숫자</b>를 누르면 펼쳐져요.</li>
+        <li><b>접기·펼치기</b> — 처음에는 모든 폴더가 접혀 있어요. 블럭을 <b>더블클릭</b>하거나 <b>▸ 숫자</b>를 누르면 바로 아래 한 계층만 열려요. 상단 <b>표시 깊이</b>로 루트에서 몇 단계까지 펼칠지 고를 수 있어요.</li>
         <li><b>하위 폴더 함께 이동</b> — 상단 설정을 끄면 선택한 블럭만 움직여요. (상하위 관계는 그대로)</li>
       </ol>
       <h3>단축키</h3>
@@ -2307,7 +2346,10 @@
     applyTemplate(TEMPLATES.find((t) => t.id === 'empty'));
   });
   const depthSelect = $('#depth-select');
-  for (let i = 1; i <= 10; i++) depthSelect.append(el('option', { value: String(i), text: i === 1 ? '1단계 (루트만)' : `${i}단계까지` }));
+  for (let i = 10; i >= 1; i--) {
+    depthSelect.firstElementChild.after(el('option', { value: String(i), text: i === 1 ? '🔽 1단계 (모두 접기)' : `🔽 ${i}단계까지 펼치기` }));
+  }
+  depthSelect.append(depthSelect.firstElementChild); // '모두 펼치기'는 맨 아래로
   depthSelect.addEventListener('change', () => {
     setDepth(parseInt(depthSelect.value, 10) || 0);
     depthSelect.blur();
@@ -2333,7 +2375,8 @@
   const PREVIEW_MAX_CHARS = 2000000;  // 이보다 긴 JSON은 입력창에 다 보여 주지 않음
   const SCAN_CONCURRENCY = 16;        // 동시에 읽는 폴더 수
   const SIZE_BATCH = 32;              // 한 번에 크기를 읽는 파일 수
-  const DEFAULT_EXCLUDES = 'node_modules, .git, .svn, .hg, .next, .nuxt, dist, build, out, target, __pycache__, .venv, venv, .idea, .vscode';
+  // .으로 시작하는 폴더(.git, .vscode 등)도 모두 분석함. 빼고 싶으면 제외 목록에 적기
+  const DEFAULT_EXCLUDES = 'node_modules, dist, build, out, target, __pycache__, venv';
 
   const SAMPLE_TREE = {
     name: 'project',
@@ -2585,7 +2628,7 @@
     return {
       maxDepth,
       excludes: new Set($('#scan-exclude').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)),
-      skipHidden: $('#scan-hidden').checked,
+      skipHidden: false, // .으로 시작하는 폴더·파일도 포함
       withStats,
       withSize: withStats && $('#scan-size').checked,
     };
