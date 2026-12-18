@@ -5,7 +5,7 @@
   const STORAGE_KEY = 'directory-policy:v1';
   const COLORS = ['#4f7cff', '#22a06b', '#e5a50a', '#e5484d', '#8e4ec6', '#0ea5b7', '#f76b15', '#6b7280'];
   const NODE_W = 200;
-  const MIN_SCALE = 0.2;
+  const MIN_SCALE = 0.02; // 대형 구조도 한 화면에 볼 수 있도록 (많이 축소하면 축소 보기로 그림)
   const MAX_SCALE = 2.5;
 
   const $ = (s) => document.querySelector(s);
@@ -26,9 +26,34 @@
   const uid = (p) => p + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const byId = (id) => state.nodes.find((n) => n.id === id);
+  // 폴더가 많아도 빠르도록 id·하위 폴더 색인을 만들어 둠.
+  // 폴더 목록이 바뀌거나(배열 교체·추가) 상하위 관계가 바뀌면(touchStructure) 다시 만든다.
+  let idxNodes = null;
+  let idxLen = -1;
+  let idxVer = -1;
+  let structVer = 0;
+  let nodeIndex = new Map();
+  let kidsIndex = new Map();
+  const touchStructure = () => { structVer++; };
+  function ensureIndex() {
+    if (idxNodes === state.nodes && idxLen === state.nodes.length && idxVer === structVer) return;
+    nodeIndex = new Map();
+    kidsIndex = new Map();
+    for (const n of state.nodes) {
+      nodeIndex.set(n.id, n);
+      if (n.parentId) {
+        let arr = kidsIndex.get(n.parentId);
+        if (!arr) kidsIndex.set(n.parentId, (arr = []));
+        arr.push(n);
+      }
+    }
+    idxNodes = state.nodes;
+    idxLen = state.nodes.length;
+    idxVer = structVer;
+  }
+  const byId = (id) => { ensureIndex(); return nodeIndex.get(id); };
   const linkById = (id) => state.links.find((l) => l.id === id);
-  const childrenOf = (id) => state.nodes.filter((n) => n.parentId === id);
+  const childrenOf = (id) => { ensureIndex(); return kidsIndex.get(id) || []; };
   const displayName = (n) => (n && n.name.trim()) || '(이름 없음)';
 
   function descendants(id) {
@@ -57,16 +82,22 @@
 
   // ================= 저장 / 상태 표시 =================
   let saveTimer = null;
+  let saveWarned = false;
   function save() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
         setStatus('브라우저에 자동 저장됨');
+        saveWarned = false;
       } catch (e) {
         setStatus('자동 저장 실패');
+        if (!saveWarned) {
+          saveWarned = true;
+          toast('작업이 커서 브라우저 자동 저장 용량을 넘었어요. 💾 JSON 내보내기로 저장해 주세요.');
+        }
       }
-    }, 250);
+    }, 300);
   }
 
   function setStatus(text) { $('#status').textContent = text; }
@@ -97,7 +128,7 @@
         attrs: Array.isArray(n.attrs)
           ? n.attrs.filter((a) => a && typeof a === 'object').map((a) => ({ key: String(a.key ?? ''), value: String(a.value ?? '') }))
           : [],
-        color: /^#[0-9a-f]{6}$/i.test(n.color) ? n.color : COLORS[0],
+        color: typeof n.color === 'string' && /^#[0-9a-f]{6}$/i.test(n.color) ? n.color : COLORS[0],
         x: Number.isFinite(+n.x) ? +n.x : 0,
         y: Number.isFinite(+n.y) ? +n.y : 0,
         parentId: typeof n.parentId === 'string' && n.parentId !== n.id ? n.parentId : null,
@@ -138,21 +169,200 @@
   }
 
   // ================= 그리기 =================
-  function render() {
-    blocksLayer.innerHTML = '';
-    blockEls.clear();
-    for (const n of state.nodes) {
-      const el = document.createElement('div');
-      el.className = 'block';
-      el.dataset.id = n.id;
-      fillBlock(el, n);
-      blocksLayer.appendChild(el);
-      blockEls.set(n.id, el);
+  // 블럭 높이는 보이는 속성 줄 수로만 정해짐(글자는 줄바꿈하지 않음).
+  // 줄 수마다 숨겨 둔 측정용 블럭으로 한 번만 재서 기억해 두므로, 화면에 없는 블럭도 크기를 앎.
+  let probeEl = null;
+  function probe() {
+    if (!probeEl) {
+      probeEl = document.createElement('div');
+      probeEl.className = 'block probe';
+      probeEl.setAttribute('aria-hidden', 'true');
     }
+    if (!probeEl.isConnected) blocksLayer.appendChild(probeEl);
+    return probeEl;
+  }
+  const heightCache = new Map(); // 보이는 속성 줄 수 → 블럭 높이
+  const attrRows = (n) => n.attrs.reduce((c, a) => c + (a.key.trim() || a.value.trim() ? 1 : 0), 0);
+  function blockHeight(n) {
+    const k = attrRows(n);
+    let h = heightCache.get(k);
+    if (h == null) {
+      const p = probe();
+      fillBlock(p, n);
+      h = p.offsetHeight;
+      heightCache.set(k, h);
+    }
+    return h;
+  }
+
+  // ---------- 보이는 것만 그리기 ----------
+  // 화면(과 여유분)에 들어오는 블럭과 선만 실제로 만들고, 많이 축소하면 가벼운 그림(축소 보기)으로 그림.
+  const OVERVIEW_SCALE = 0.45;    // 이보다 작게 축소하면 축소 보기
+  const OVERVIEW_MIN_NODES = 300; // 폴더가 이만큼 이상일 때만 축소 보기 사용
+  const CULL_MARGIN = 240;        // 화면 밖으로 이만큼(px)까지는 미리 그려 둠
+  let viewW = canvas.clientWidth;
+  let viewH = canvas.clientHeight;
+  const isOverview = () => state.view.scale < OVERVIEW_SCALE && state.nodes.length >= OVERVIEW_MIN_NODES;
+  function viewRect(margin = CULL_MARGIN) {
+    const v = state.view;
+    return {
+      x1: (-margin - v.x) / v.scale,
+      y1: (-margin - v.y) / v.scale,
+      x2: (viewW + margin - v.x) / v.scale,
+      y2: (viewH + margin - v.y) / v.scale,
+    };
+  }
+  const boxIn = (b, r) => b.x < r.x2 && b.x + b.w > r.x1 && b.y < r.y2 && b.y + b.h > r.y1;
+  const pairIn = (a, b, r) =>
+    Math.min(a.x, b.x) < r.x2 && Math.max(a.x + a.w, b.x + b.w) > r.x1 &&
+    Math.min(a.y, b.y) < r.y2 && Math.max(a.y + a.h, b.y + b.h) > r.y1;
+
+  function mount(n, parent) {
+    const el = document.createElement('div');
+    el.className = 'block';
+    el.dataset.id = n.id;
+    fillBlock(el, n);
+    if (selected && selected.type === 'node' && selected.id === n.id) el.classList.add('selected');
+    parent.appendChild(el);
+    blockEls.set(n.id, el);
+  }
+  function unmount(id) {
+    const el = blockEls.get(id);
+    if (!el) return;
+    el.remove();
+    blockEls.delete(id);
+    if (selEl === el) selEl = null;
+    for (const k of Object.keys(highlighted)) if (highlighted[k] === id) highlighted[k] = null;
+  }
+
+  let refreshPending = false;
+  function scheduleRefresh() {
+    if (refreshPending) return;
+    refreshPending = true;
+    requestAnimationFrame(refresh);
+  }
+  const dragLayerActive = () => !!(drag && drag.type === 'node' && drag.g);
+  function refresh() {
+    refreshPending = false;
+    // 블럭을 끄는 중이면 선·블럭을 다시 만들지 않음 (놓을 때 stopDragLayer가 refresh 함)
+    if (dragLayerActive()) return;
+    const ov = isOverview();
+    canvas.classList.toggle('overview', ov);
+    const keep = new Set();
+    if (!ov) {
+      const r = viewRect();
+      for (const n of state.nodes) if (boxIn(box(n.id), r)) keep.add(n.id);
+    }
+    for (const id of [...blockEls.keys()]) if (!keep.has(id)) unmount(id);
+    const frag = document.createDocumentFragment();
+    for (const id of keep) if (!blockEls.has(id)) mount(byId(id), frag);
+    blocksLayer.appendChild(frag);
     applySelectionClass();
     renderEdges();
+    drawOverview();
+  }
+
+  function render() {
+    for (const id of [...blockEls.keys()]) unmount(id);
+    blocksLayer.innerHTML = '';
+    selEl = null;
+    canvas.classList.toggle('many', state.nodes.length > 800);
     applyView();
+    refresh();
     $('#empty-hint').classList.toggle('show', state.nodes.length === 0);
+  }
+
+  // ---------- 축소 보기 ----------
+  const overviewCanvas = $('#overview');
+  function drawOverview() {
+    const c = overviewCanvas;
+    if (!isOverview()) {
+      if (c.width) { c.width = 0; c.height = 0; }
+      return;
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.round(viewW * dpr);
+    const ch = Math.round(viewH * dpr);
+    if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+    const ctx = c.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+    const v = state.view;
+    ctx.translate(v.x, v.y);
+    ctx.scale(v.scale, v.scale);
+    const r = viewRect(20);
+    const px = 1 / v.scale; // 화면 1px
+
+    // 선
+    ctx.lineWidth = 1.5 * px;
+    ctx.globalAlpha = 0.7;
+    for (const n of state.nodes) {
+      if (!n.parentId) continue;
+      const p = byId(n.parentId);
+      if (!p) continue;
+      const a = box(p.id);
+      const b = box(n.id);
+      if (!pairIn(a, b, r)) continue;
+      const cv = curve(a, b);
+      ctx.strokeStyle = p.color;
+      ctx.beginPath();
+      ctx.moveTo(cv.sx, cv.sy);
+      ctx.bezierCurveTo(cv.c1x, cv.c1y, cv.c2x, cv.c2y, cv.ex, cv.ey);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#8b93a7';
+    ctx.setLineDash([5 * px, 4 * px]);
+    for (const l of state.links) {
+      if (!byId(l.from) || !byId(l.to)) continue;
+      const a = box(l.from);
+      const b = box(l.to);
+      if (!pairIn(a, b, r)) continue;
+      const cv = curve(a, b);
+      ctx.beginPath();
+      ctx.moveTo(cv.sx, cv.sy);
+      ctx.bezierCurveTo(cv.c1x, cv.c1y, cv.c2x, cv.c2y, cv.ex, cv.ey);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+
+    // 블럭
+    const showText = v.scale * 15 >= 6; // 글자가 화면에서 6px 이상일 때만
+    ctx.font = `700 15px ${getComputedStyle(document.body).fontFamily}`;
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = px;
+    for (const n of state.nodes) {
+      const b = box(n.id);
+      if (!boxIn(b, r)) continue;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.strokeStyle = '#d5dae3';
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+      ctx.fillStyle = n.color;
+      ctx.fillRect(b.x, b.y, 6, b.h);
+      if (showText) {
+        const name = displayName(n);
+        ctx.fillStyle = '#1f2937';
+        ctx.fillText(name.length > 18 ? name.slice(0, 17) + '…' : name, b.x + 16, b.y + 20);
+      }
+    }
+    // 선택 표시
+    if (selected && selected.type === 'node' && byId(selected.id)) {
+      const b = box(selected.id);
+      ctx.strokeStyle = byId(selected.id).color;
+      ctx.lineWidth = 3 * px;
+      ctx.strokeRect(b.x - 4 * px, b.y - 4 * px, b.w + 8 * px, b.h + 8 * px);
+    }
+  }
+
+  // 축소 보기에서 클릭한 곳의 폴더
+  function nodeAt(wx, wy) {
+    for (let i = state.nodes.length - 1; i >= 0; i--) {
+      const n = state.nodes[i];
+      const b = box(n.id);
+      if (wx >= b.x && wx <= b.x + b.w && wy >= b.y && wy <= b.y + b.h) return n;
+    }
+    return null;
   }
 
   function fillBlock(el, n) {
@@ -194,18 +404,21 @@
     if (n && el) fillBlock(el, n);
     applySelectionClass();
     renderEdges();
+    drawOverview();
   }
 
+  let selEl = null;
   function applySelectionClass() {
-    for (const [id, el] of blockEls) {
-      el.classList.toggle('selected', !!selected && selected.type === 'node' && selected.id === id);
-    }
+    if (selEl && !selEl.isConnected) selEl = null;
+    const want = selected && selected.type === 'node' ? blockEls.get(selected.id) || null : null;
+    if (selEl && selEl !== want) selEl.classList.remove('selected');
+    if (want) want.classList.add('selected');
+    selEl = want;
   }
 
   function box(id) {
     const n = byId(id);
-    const el = blockEls.get(id);
-    return { x: n.x, y: n.y, w: el ? el.offsetWidth : NODE_W, h: el ? el.offsetHeight : 60 };
+    return { x: n.x, y: n.y, w: NODE_W, h: blockHeight(n) };
   }
 
   // 두 블럭을 잇는 곡선 좌표
@@ -232,31 +445,43 @@
   }
 
   let tempLink = null; // 선 연결 중 { from, x, y }
+  const treeEdgeEls = new Map(); // 하위 폴더 id → 상위와 잇는 선
+  const linkEdgeEls = new Map(); // 연결 id → { path, hit, label }
+  let tempEdgeEl = null;
 
   function renderEdges() {
+    if (dragLayerActive()) return; // 끄는 중에는 놓은 뒤 다시 그림
     let h =
       '<defs>' +
       '<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#8b93a7"/></marker>' +
       '<marker id="arrow-sel" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#4f7cff"/></marker>' +
       '</defs>';
-    // 상하위(트리) 연결
+    const ov = isOverview();
+    const r = viewRect();
+    // 상하위(트리) 연결 — 화면에 보이는 것만 (축소 보기에서는 캔버스에 그림)
     for (const n of state.nodes) {
-      if (!n.parentId) continue;
+      if (ov || !n.parentId) continue;
       const p = byId(n.parentId);
       if (!p) continue;
-      h += `<path class="edge tree" stroke="${esc(p.color)}" d="${pathD(curve(box(p.id), box(n.id)))}"/>`;
+      const a = box(p.id);
+      const b = box(n.id);
+      if (!pairIn(a, b, r)) continue;
+      h += `<path class="edge tree" data-c="${esc(n.id)}" stroke="${esc(p.color)}" d="${pathD(curve(a, b))}"/>`;
     }
     // 자유 선 연결
     for (const l of state.links) {
-      if (!byId(l.from) || !byId(l.to)) continue;
-      const c = curve(box(l.from), box(l.to));
+      if (ov || !byId(l.from) || !byId(l.to)) continue;
+      const a = box(l.from);
+      const b = box(l.to);
+      if (!pairIn(a, b, r)) continue;
+      const c = curve(a, b);
       const d = pathD(c);
       const sel = selected && selected.type === 'link' && selected.id === l.id;
-      h += `<path class="edge link${sel ? ' sel' : ''}" marker-end="url(#${sel ? 'arrow-sel' : 'arrow'})" d="${d}"/>`;
+      h += `<path class="edge link${sel ? ' sel' : ''}" data-l="${esc(l.id)}" marker-end="url(#${sel ? 'arrow-sel' : 'arrow'})" d="${d}"/>`;
       h += `<path class="link-hit" data-link="${esc(l.id)}" d="${d}"/>`;
       if (l.label.trim()) {
         const m = bezierPoint(c, 0.5);
-        h += `<text class="link-label" x="${m.x}" y="${m.y}">${esc(l.label.trim())}</text>`;
+        h += `<text class="link-label" data-lt="${esc(l.id)}" x="${m.x}" y="${m.y}">${esc(l.label.trim())}</text>`;
       }
     }
     if (tempLink) {
@@ -265,6 +490,172 @@
       h += `<path class="edge temp" d="${pathD(c)}"/>`;
     }
     edgesSvg.innerHTML = h;
+    treeEdgeEls.clear();
+    linkEdgeEls.clear();
+    for (const p of edgesSvg.querySelectorAll('path.tree')) treeEdgeEls.set(p.dataset.c, p);
+    for (const p of edgesSvg.querySelectorAll('path.link')) linkEdgeEls.set(p.dataset.l, { path: p, hit: null, label: null });
+    for (const p of edgesSvg.querySelectorAll('path.link-hit')) { const e = linkEdgeEls.get(p.dataset.link); if (e) e.hit = p; }
+    for (const t of edgesSvg.querySelectorAll('text.link-label')) { const e = linkEdgeEls.get(t.dataset.lt); if (e) e.label = t; }
+    tempEdgeEl = edgesSvg.querySelector('path.temp');
+  }
+
+  // 옮긴 폴더들(ids)에 닿은 선만 다시 계산 (드래그 중 매 프레임 전체를 다시 그리지 않도록)
+  function updateEdgesFor(ids) {
+    for (const id of ids) {
+      const n = byId(id);
+      if (n && n.parentId) {
+        const p = treeEdgeEls.get(id);
+        if (p && byId(n.parentId)) p.setAttribute('d', pathD(curve(box(n.parentId), box(id))));
+      }
+      for (const k of childrenOf(id)) {
+        if (ids.has(k.id)) continue;
+        const p = treeEdgeEls.get(k.id);
+        if (p) p.setAttribute('d', pathD(curve(box(id), box(k.id))));
+      }
+    }
+    for (const l of state.links) {
+      if (ids.has(l.from) || ids.has(l.to)) updateLinkEl(l);
+    }
+  }
+
+  function updateLinkEl(l) {
+    const e = linkEdgeEls.get(l.id);
+    if (!e || !byId(l.from) || !byId(l.to)) return;
+    const c = curve(box(l.from), box(l.to));
+    const d = pathD(c);
+    e.path.setAttribute('d', d);
+    if (e.hit) e.hit.setAttribute('d', d);
+    if (e.label) {
+      const m = bezierPoint(c, 0.5);
+      e.label.setAttribute('x', m.x);
+      e.label.setAttribute('y', m.y);
+    }
+  }
+
+  // ---------- 드래그 레이어 ----------
+  // 끄는 폴더 묶음(블럭과 안쪽 선)을 별도 레이어로 옮겨 레이어 하나만 움직임.
+  // 하위 폴더가 수천 개여도 매 프레임 블럭마다 위치를 바꾸지 않아 빠름.
+  const dragLayer = document.createElement('div');
+  dragLayer.className = 'drag-layer';
+  world.appendChild(dragLayer);
+
+  function startDragLayer(d) {
+    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    edgesSvg.appendChild(g);
+    for (const sid of d.sub) {
+      const el = blockEls.get(sid);
+      if (el) dragLayer.appendChild(el);
+      if (sid !== d.id) {
+        const p = treeEdgeEls.get(sid);
+        if (p) g.appendChild(p);
+      }
+    }
+    d.crossLinks = [];
+    for (const l of state.links) {
+      const a = d.sub.has(l.from);
+      const b = d.sub.has(l.to);
+      if (a && b) {
+        const e = linkEdgeEls.get(l.id);
+        if (e) for (const x of [e.path, e.hit, e.label]) if (x) g.appendChild(x);
+      } else if (a || b) {
+        d.crossLinks.push(l);
+      }
+    }
+    d.g = g;
+  }
+
+  function moveDragLayer(d, dx, dy) {
+    dragLayer.style.transform = `translate(${dx}px, ${dy}px)`;
+    d.g.setAttribute('transform', `translate(${dx},${dy})`);
+    // 묶음 바깥과 이어진 선만 다시 계산
+    const n = byId(d.id);
+    if (n && n.parentId && byId(n.parentId)) {
+      const p = treeEdgeEls.get(d.id);
+      if (p) p.setAttribute('d', pathD(curve(box(n.parentId), box(d.id))));
+    }
+    for (const l of d.crossLinks) updateLinkEl(l);
+  }
+
+  // 끄는 중 화면 안으로 들어온 (처음엔 화면 밖이라 그려지지 않았던) 하위 폴더를 레이어에 추가.
+  // 레이어 전체가 이동량만큼 옮겨져 있으므로 원래 위치에 붙이면 됨.
+  let dragSyncPending = false;
+  function scheduleDragSync() {
+    if (dragSyncPending) return;
+    dragSyncPending = true;
+    requestAnimationFrame(() => {
+      dragSyncPending = false;
+      if (dragLayerActive()) syncDragLayer(drag);
+    });
+  }
+  function syncDragLayer(d) {
+    if (isOverview()) return;
+    const r = viewRect();
+    const origBox = (id) => {
+      const o = d.orig.get(id);
+      return { x: o.x, y: o.y, w: NODE_W, h: blockHeight(byId(id)) };
+    };
+    for (const sid of d.sub) {
+      const n = byId(sid);
+      if (!n) continue;
+      if (!blockEls.has(sid) && boxIn(box(sid), r)) {
+        mount(n, dragLayer);
+        const el = blockEls.get(sid);
+        el.style.left = d.orig.get(sid).x + 'px';
+        el.style.top = d.orig.get(sid).y + 'px';
+      }
+      // 묶음 안쪽 선 (상위도 묶음 안에 있을 때)
+      if (sid !== d.id && n.parentId && d.sub.has(n.parentId) && !treeEdgeEls.has(sid) && blockEls.has(sid)) {
+        const p = byId(n.parentId);
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('class', 'edge tree');
+        path.setAttribute('stroke', p.color);
+        path.setAttribute('d', pathD(curve(origBox(p.id), origBox(sid))));
+        d.g.appendChild(path);
+        treeEdgeEls.set(sid, path);
+      }
+    }
+    // 묶음 바깥과 이어진 자유 연결 중 아직 안 그려진 것
+    for (const l of d.crossLinks) {
+      if (linkEdgeEls.has(l.id) || !byId(l.from) || !byId(l.to)) continue;
+      if (!pairIn(box(l.from), box(l.to), r)) continue;
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('class', 'edge link');
+      path.setAttribute('marker-end', 'url(#arrow)');
+      edgesSvg.appendChild(path);
+      linkEdgeEls.set(l.id, { path, hit: null, label: null });
+      updateLinkEl(l);
+    }
+  }
+
+  function stopDragLayer(d) {
+    if (!d.g) return;
+    dragLayer.style.transform = '';
+    for (const sid of d.sub) {
+      const el = blockEls.get(sid);
+      const n = byId(sid);
+      if (el && n) {
+        el.style.left = n.x + 'px';
+        el.style.top = n.y + 'px';
+        blocksLayer.appendChild(el);
+      }
+    }
+    d.g = null;
+    refresh();
+  }
+  // stopDragLayer 안의 refresh가 끄는 중으로 판단하지 않도록, drag를 비운 뒤 호출해야 함
+
+  function updateTempEdge() {
+    if (!tempLink || !tempEdgeEl || !byId(tempLink.from)) { renderEdges(); return; }
+    const c = curve(box(tempLink.from), { x: tempLink.x, y: tempLink.y, w: 0, h: 0 });
+    tempEdgeEl.setAttribute('d', pathD(c));
+  }
+
+  // 선택한 선 표시만 바꿈
+  function setLinkSelected(id, on) {
+    const e = id && linkEdgeEls.get(id);
+    if (!e) return;
+    e.path.classList.toggle('sel', on);
+    e.path.setAttribute('marker-end', `url(#${on ? 'arrow-sel' : 'arrow'})`);
   }
 
   // ================= 화면 이동 / 확대 =================
@@ -274,6 +665,7 @@
     canvas.style.backgroundSize = `${24 * v.scale}px ${24 * v.scale}px`;
     canvas.style.backgroundPosition = `${v.x}px ${v.y}px`;
     $('#zoom-reset').textContent = Math.round(v.scale * 100) + '%';
+    scheduleRefresh();
   }
 
   function toWorld(cx, cy) {
@@ -404,9 +796,10 @@
       return;
     }
     n.parentId = targetId;
+    touchStructure();
     const pos = nextChildPos(t, id);
     moveSubtree(id, pos.x - n.x, pos.y - n.y);
-    renderEdges();
+    refresh();
     renderPanel();
     save();
     toast(`'${displayName(n)}' → '${displayName(t)}' 의 하위 폴더로 붙였어요.`);
@@ -416,8 +809,9 @@
     const n = byId(id);
     if (!n || !n.parentId) return;
     n.parentId = null;
+    touchStructure();
     moveSubtree(id, 30, 30);
-    renderEdges();
+    refresh();
     renderPanel();
     save();
     toast('상위 연결을 해제했어요.');
@@ -445,6 +839,9 @@
     }
     const l = { id: uid('l'), from, to, label: '' };
     state.links.push(l);
+    selected = null;
+    tempLink = null;
+    renderEdges(); // 새 선과 임시 선 정리를 그린 뒤 선택
     select({ type: 'link', id: l.id });
     save();
     toast('선으로 연결했어요. 오른쪽 패널에서 연결 설명을 적을 수 있어요.');
@@ -459,9 +856,15 @@
   }
 
   function select(s, focusName = false) {
+    const prevLink = selected && selected.type === 'link' ? selected.id : null;
     selected = s;
+    const nextLink = selected && selected.type === 'link' ? selected.id : null;
     applySelectionClass();
-    renderEdges();
+    if (prevLink !== nextLink) {
+      setLinkSelected(prevLink, false);
+      setLinkSelected(nextLink, true);
+    }
+    drawOverview();
     renderPanel();
     if (focusName) {
       const input = $('#f-name');
@@ -495,7 +898,7 @@
       const el = blockEls.get(n.id);
       if (el) { el.style.left = n.x + 'px'; el.style.top = n.y + 'px'; }
     }
-    renderEdges();
+    refresh();
     save();
   }
 
@@ -678,8 +1081,13 @@
     return null;
   }
 
+  const highlighted = {}; // 강조 종류 → 블럭 id
   function setHighlight(cls, id) {
-    for (const [bid, e] of blockEls) e.classList.toggle(cls, bid === id);
+    const prev = highlighted[cls] || null;
+    if (prev === id) return;
+    if (prev) blockEls.get(prev)?.classList.remove(cls);
+    if (id) blockEls.get(id)?.classList.add(cls);
+    highlighted[cls] = id;
   }
 
   function pinchInfo() {
@@ -694,6 +1102,7 @@
     canvas.classList.remove('panning');
     if (d.type === 'node') {
       blockEls.get(d.id)?.classList.remove('dragging');
+      stopDragLayer(d);
       setHighlight('drop-target', null);
       if (cancelled) { save(); return; }
       if (!d.moved) select({ type: 'node', id: d.id });
@@ -705,7 +1114,14 @@
       if (!cancelled && d.target) addLink(d.from, d.target);
       else renderEdges();
     } else if (d.type === 'pan') {
-      if (!cancelled && !d.moved) select(null);
+      if (!cancelled && !d.moved) {
+        let hitNode = null;
+        if (isOverview()) {
+          const w = toWorld(d.sx, d.sy);
+          hitNode = nodeAt(w.x, w.y);
+        }
+        select(hitNode ? { type: 'node', id: hitNode.id } : null);
+      }
       save();
     }
   }
@@ -726,7 +1142,7 @@
           const be = blockEls.get(sid);
           if (be) { be.style.left = n.x + 'px'; be.style.top = n.y + 'px'; }
         }
-        renderEdges();
+        updateEdgesFor(drag.sub);
       }
       endDrag(true);
       for (const pid of pointers.keys()) {
@@ -789,24 +1205,30 @@
         drag.moved = true;
         blockEls.get(drag.id)?.classList.add('dragging');
       }
+      if (!drag.g) startDragLayer(drag);
       const s = state.view.scale;
+      const dx = dxs / s;
+      const dy = dys / s;
       for (const [sid, o] of drag.orig) {
         const n = byId(sid);
-        n.x = Math.round(o.x + dxs / s);
-        n.y = Math.round(o.y + dys / s);
-        const be = blockEls.get(sid);
-        if (be) { be.style.left = n.x + 'px'; be.style.top = n.y + 'px'; }
+        if (!n) continue;
+        n.x = Math.round(o.x + dx);
+        n.y = Math.round(o.y + dy);
       }
+      const ro = drag.orig.get(drag.id);
+      const rn = byId(drag.id);
+      if (!rn) { endDrag(true); return; }
+      moveDragLayer(drag, rn.x - ro.x, rn.y - ro.y);
+      scheduleDragSync();
       drag.target = blockAt(e.clientX, e.clientY, drag.sub);
       setHighlight('drop-target', drag.target);
-      renderEdges();
     } else if (drag.type === 'link') {
       const w = toWorld(e.clientX, e.clientY);
       tempLink.x = w.x;
       tempLink.y = w.y;
       drag.target = blockAt(e.clientX, e.clientY, new Set([drag.from]));
       setHighlight('link-target', drag.target);
-      renderEdges();
+      updateTempEdge();
     } else if (drag.type === 'pan') {
       const dx = e.clientX - drag.sx;
       const dy = e.clientY - drag.sy;
@@ -840,12 +1262,18 @@
     // 포인터 캡처 때문에 e.target이 캔버스로 바뀔 수 있으므로, 실제 좌표 아래 요소로 확인
     const under = document.elementsFromPoint(e.clientX, e.clientY);
     if (under.some((u) => u.closest && (u.closest('.block') || u.closest('.zoom') || u.closest('.link-hit')))) return;
+    if (isOverview()) {
+      // 축소 보기: 더블클릭한 곳을 100%로 확대
+      zoomAt(e.clientX, e.clientY, 1 / state.view.scale);
+      return;
+    }
     const w = toWorld(e.clientX, e.clientY);
     addRootAt(w.x, w.y);
   });
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
+    if (drag && drag.type === 'node') return; // 끄는 중에는 확대·축소하지 않음
     const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
     zoomAt(e.clientX, e.clientY, factor);
   }, { passive: false });
@@ -859,6 +1287,11 @@
     }
     // 버튼 등 다른 요소에 포커스가 있으면 키보드 기본 동작(Tab 이동 등)을 그대로 둠
     if (active && active !== document.body && active !== canvas) return;
+    if (drag && e.key !== 'Escape') {
+      // 끄는 중에는 삭제·추가하지 않음
+      if (e.key === 'Tab' || e.key === 'Delete' || e.key === 'Backspace') e.preventDefault();
+      return;
+    }
     if ((e.key === 'Delete' || e.key === 'Backspace') && selected) {
       e.preventDefault();
       if (selected.type === 'node') deleteNode(selected.id);
@@ -994,9 +1427,15 @@
     reader.onload = () => {
       try {
         const parsed = parseAnyJSON(String(reader.result));
+        if (parsed.kind !== 'tree' && parsed.state.nodes.length > CANVAS_MAX_NODES) {
+          alert(`이 파일은 폴더가 ${fmt(parsed.state.nodes.length)}개라 불러올 수 없어요. (캔버스 최대 ${fmt(CANVAS_MAX_NODES)}개)`);
+          return;
+        }
         if (state.nodes.length && !confirm('불러온 파일로 현재 캔버스를 바꿀까요?')) return;
         if (parsed.kind === 'tree') {
-          loadTree(parsed.roots, false);
+          const roots = prepareTreeForCanvas(parsed.roots, CANVAS_MAX_NODES);
+          if (!roots) return;
+          loadTree(roots, false);
           toast(`'${file.name}' 을(를) 불러왔어요. (폴더 ${state.nodes.length}개)`);
           return;
         }
@@ -1103,7 +1542,12 @@
     const s = state.view.scale;
     for (const n of state.nodes) {
       const bx = box(n.id);
-      const blockEl = blockEls.get(n.id);
+      let blockEl = blockEls.get(n.id);
+      if (!blockEl) {
+        // 화면 밖이라 그려지지 않은 블럭은 측정용 블럭에 내용을 채워 글자 위치를 잼
+        blockEl = probe();
+        fillBlock(blockEl, n);
+      }
       ctx.save();
       ctx.shadowColor = 'rgba(15,23,42,0.10)';
       ctx.shadowBlur = 10;
@@ -1190,9 +1634,12 @@
   $('#zoom-fit').addEventListener('click', fit);
 
   // ================= 폴더 구조 JSON (트리 형식) =================
-  const TREE_MAX_NODES = 3000;   // JSON으로 띄울 수 있는 최대 폴더 수
-  const SCAN_MAX_NODES = 1500;   // 로컬 분석 결과에 넣을 최대 폴더 수
-  const SCAN_MAX_FILES = 300000; // 로컬 분석 시 읽을 최대 파일 수
+  const CANVAS_MAX_NODES = 10000;     // 캔버스에 한 번에 띄울 수 있는 최대 폴더 수
+  const TREE_MAX_NODES = 500000;      // JSON으로 읽거나 분석 결과에 담을 수 있는 최대 폴더 수
+  const TREE_MAX_DEPTH = 256;         // JSON 폴더 깊이 한도
+  const PREVIEW_MAX_CHARS = 2000000;  // 이보다 긴 JSON은 입력창에 다 보여 주지 않음
+  const SCAN_CONCURRENCY = 16;        // 동시에 읽는 폴더 수
+  const SIZE_BATCH = 32;              // 한 번에 크기를 읽는 파일 수
   const DEFAULT_EXCLUDES = 'node_modules, .git, .svn, .hg, .next, .nuxt, dist, build, out, target, __pycache__, .venv, venv, .idea, .vscode';
 
   const SAMPLE_TREE = {
@@ -1205,6 +1652,9 @@
       { name: 'archive', attrs: { '권한': '읽기 전용', '보존 기간': '3년' } },
     ],
   };
+
+  const nextFrame = () => new Promise((r) => setTimeout(r, 0));
+  const fmt = (n) => n.toLocaleString('ko-KR');
 
   // attrs: {키: 값} 객체, [{key, value}] 배열, [[키, 값]] 배열 모두 허용
   function treeAttrs(a) {
@@ -1229,8 +1679,8 @@
       if (!t || typeof t !== 'object' || Array.isArray(t)) {
         throw new Error(`${where}: 폴더는 { "name": "..." } 형태의 객체여야 합니다.`);
       }
-      if (depth > 64) throw new Error('폴더 깊이가 너무 깊어요. (최대 64단계)');
-      if (++count > TREE_MAX_NODES) throw new Error(`폴더가 너무 많아요. (최대 ${TREE_MAX_NODES}개)`);
+      if (depth > TREE_MAX_DEPTH) throw new Error(`폴더 깊이가 너무 깊어요. (최대 ${TREE_MAX_DEPTH}단계)`);
+      if (++count > TREE_MAX_NODES) throw new Error(`폴더가 너무 많아요. (최대 ${fmt(TREE_MAX_NODES)}개)`);
       const name = String(t.name ?? '');
       const label = name || where;
       const kids = t.children == null ? [] : t.children;
@@ -1241,7 +1691,7 @@
         name,
         owner: String(t.owner ?? ''),
         attrs,
-        color: /^#[0-9a-f]{6}$/i.test(t.color) ? t.color : null,
+        color: typeof t.color === 'string' && /^#[0-9a-f]{6}$/i.test(t.color) ? t.color : null,
         children: kids.map((c, i) => conv(c, depth + 1, `'${label}'의 ${i + 1}번째 하위 폴더`)),
       };
     };
@@ -1258,6 +1708,85 @@
     return { kind: 'tree', roots: parseTree(tree) };
   }
 
+  // 폴더가 limit개를 넘으면 위쪽 폴더부터 하위 폴더 묶음 단위로 limit개까지 채우고,
+  // 다 못 넣은 폴더는 접어서 '하위 폴더: N개 (화면 표시 한도로 생략)'으로 표시
+  function limitTree(roots, limit) {
+    const subtreeSize = (t) => {
+      let c = 0;
+      const st = [t];
+      while (st.length) {
+        const x = st.pop();
+        c++;
+        for (const k of x.children) st.push(k);
+      }
+      return c;
+    };
+    let total = 0;
+    for (const r of roots) total += subtreeSize(r);
+    if (total <= limit) return { roots, total, shown: total };
+
+    if (roots.length >= limit) {
+      // 최상위 폴더만으로도 넘치면 앞에서부터 limit개만
+      const cut = roots.slice(0, limit).map((r) => (r.children.length
+        ? { ...r, attrs: [...r.attrs, { key: '하위 폴더', value: `${fmt(subtreeSize(r) - 1)}개 (화면 표시 한도로 생략)` }], children: [] }
+        : r));
+      return { roots: cut, total, shown: cut.length };
+    }
+    // 너비 우선으로 훑으며, 하위 폴더 묶음이 남은 자리에 통째로 들어가면 펼침
+    const expand = new Set();
+    let shown = roots.length;
+    const queue = [...roots];
+    for (let qi = 0; qi < queue.length && shown < limit; qi++) {
+      const t = queue[qi];
+      const k = t.children.length;
+      if (k && shown + k <= limit) {
+        expand.add(t);
+        shown += k;
+        for (const c of t.children) queue.push(c);
+      }
+    }
+    // 남은 자리는 너무 커서 못 펼친 묶음을 앞에서부터 일부만 펼쳐 채움
+    const partial = new Map();
+    for (let qi = 0; qi < queue.length && shown < limit; qi++) {
+      const t = queue[qi];
+      if (expand.has(t) || !t.children.length) continue;
+      const n = Math.min(t.children.length, limit - shown);
+      partial.set(t, n);
+      shown += n;
+    }
+    const build = (t) => {
+      if (expand.has(t)) return { ...t, children: t.children.map(build) };
+      if (partial.has(t)) {
+        const n = partial.get(t);
+        const rest = t.children.slice(n).reduce((a, c) => a + subtreeSize(c), 0);
+        return {
+          ...t,
+          attrs: [...t.attrs, { key: '하위 폴더', value: `${fmt(rest)}개 더 있음 (화면 표시 한도로 생략)` }],
+          children: t.children.slice(0, n).map(build),
+        };
+      }
+      if (!t.children.length) return t;
+      return {
+        ...t,
+        attrs: [...t.attrs, { key: '하위 폴더', value: `${fmt(subtreeSize(t) - 1)}개 (화면 표시 한도로 생략)` }],
+        children: [],
+      };
+    };
+    return { roots: roots.map(build), total, shown };
+  }
+
+  // 화면 한도를 넘으면 사용자에게 묻고 줄인 트리를 돌려줌 (취소하면 null)
+  function prepareTreeForCanvas(roots, room) {
+    const lim = limitTree(roots, room);
+    if (lim.total <= lim.shown) return lim.roots;
+    const ok = confirm(
+      `폴더가 ${fmt(lim.total)}개예요. 캔버스에는 ${fmt(room)}개까지 띄울 수 있어서 ` +
+      `위쪽 폴더부터 ${fmt(lim.shown)}개를 띄우고, 나머지는 접어서 개수로 표시할게요.\n` +
+      '(전체 결과는 [파일로 저장]으로 보관할 수 있어요.) 계속할까요?'
+    );
+    return ok ? lim.roots : null;
+  }
+
   function loadTree(roots, append) {
     let startX = 0;
     let startY = 0;
@@ -1271,16 +1800,21 @@
     selected = null;
     const rootOffset = state.nodes.filter((n) => !n.parentId).length;
     const created = [];
-    const build = (t, parentId, color, depth) => {
+    // 깊은 트리에서도 안전하도록 스택으로 만듦
+    const stack = roots.map((r, i) => ({ t: r, parentId: null, color: COLORS[(rootOffset + i) % COLORS.length], depth: 0 })).reverse();
+    while (stack.length) {
+      const { t, parentId, color, depth } = stack.pop();
       const n = addNode({ name: t.name, owner: t.owner, attrs: t.attrs.map((a) => ({ ...a })), color: t.color || color, parentId });
       if (!parentId) created.push(n);
-      t.children.forEach((c, i) => build(c, n.id, depth === 0 ? COLORS[(i + 1) % COLORS.length] : n.color, depth + 1));
-    };
-    roots.forEach((r, i) => build(r, null, COLORS[(rootOffset + i) % COLORS.length], 0));
+      for (let i = t.children.length - 1; i >= 0; i--) {
+        stack.push({ t: t.children[i], parentId: n.id, color: depth === 0 ? COLORS[(i + 1) % COLORS.length] : n.color, depth: depth + 1 });
+      }
+    }
+    touchStructure();
+    layoutAll(created, startX, startY); // 위치를 먼저 정한 뒤 화면에 보이는 것만 그림
+    fit();
     render();
     renderPanel();
-    layoutAll(created, startX, startY);
-    fit();
     save();
   }
 
@@ -1291,8 +1825,9 @@
     let dy = 0;
     if (state.nodes.length) {
       const b = bounds();
-      const minX = Math.min(...next.nodes.map((n) => n.x));
-      const minY = Math.min(...next.nodes.map((n) => n.y));
+      let minX = Infinity;
+      let minY = Infinity;
+      for (const n of next.nodes) { minX = Math.min(minX, n.x); minY = Math.min(minY, n.y); }
       dx = b.minX - minX;
       dy = b.maxY + 80 - minY;
     }
@@ -1301,6 +1836,7 @@
       state.nodes.push({ ...n, id: idMap.get(n.id), parentId: n.parentId ? idMap.get(n.parentId) : null, x: n.x + dx, y: n.y + dy });
     }
     for (const l of next.links) state.links.push({ ...l, id: uid('l'), from: idMap.get(l.from), to: idMap.get(l.to) });
+    touchStructure();
     selected = null;
     render();
     renderPanel();
@@ -1318,7 +1854,7 @@
       const attrs = n.attrs.filter((a) => a.key.trim() || a.value.trim());
       if (attrs.length) {
         const keys = attrs.map((a) => a.key);
-        o.attrs = new Set(keys).size === keys.length
+        o.attrs = new Set(keys).size === keys.length && !keys.some((k) => /^(0|[1-9]\d*)$/.test(k))
           ? Object.fromEntries(attrs.map((a) => [a.key, a.value]))
           : attrs.map((a) => ({ key: a.key, value: a.value }));
       }
@@ -1334,135 +1870,228 @@
   // ---------- 로컬 폴더 분석 ----------
   function formatBytes(b) {
     if (b < 1024) return b + ' B';
-    const units = ['KB', 'MB', 'GB', 'TB'];
+    const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
     let v = b;
     let i = -1;
     do { v /= 1024; i++; } while (v >= 1024 && i < units.length - 1);
     return (v >= 100 ? Math.round(v) : v.toFixed(1)) + ' ' + units[i];
   }
 
-  function topExtensions(files) {
-    const m = new Map();
-    for (const f of files) {
-      const dot = f.name.lastIndexOf('.');
-      if (dot <= 0 || dot === f.name.length - 1) continue;
-      const ext = f.name.slice(dot + 1).toLowerCase();
-      m.set(ext, (m.get(ext) || 0) + 1);
-    }
-    return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([e, c]) => `${e} ${c}`).join(', ');
+  function topExtensions(exts) {
+    return [...exts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([e, c]) => `${e} ${fmt(c)}`).join(', ');
   }
 
   function readScanOptions() {
-    const depth = clamp(parseInt($('#scan-depth').value, 10) || 4, 1, 30);
-    $('#scan-depth').value = depth;
+    const raw = $('#scan-depth').value.trim();
+    let maxDepth = TREE_MAX_DEPTH; // 비우면 JSON이 허용하는 최대 깊이까지
+    if (raw !== '') {
+      maxDepth = clamp(parseInt(raw, 10) || 1, 1, TREE_MAX_DEPTH);
+      $('#scan-depth').value = maxDepth;
+    }
+    const withStats = $('#scan-stats').checked;
     return {
-      maxDepth: depth,
+      maxDepth,
       excludes: new Set($('#scan-exclude').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)),
       skipHidden: $('#scan-hidden').checked,
-      withStats: $('#scan-stats').checked,
+      withStats,
+      withSize: withStats && $('#scan-size').checked,
     };
   }
 
-  const makeDir = (name) => ({ name, files: [], dirs: new Map(), excluded: [] });
+  // 폴더마다 파일 목록 대신 개수·크기·확장자 집계만 저장 (대형 폴더에서도 메모리 절약)
+  // scanned: 내용을 읽었는지, partial: 읽다가 중지됐는지
+  const makeDir = (name) => ({ name, files: 0, size: 0, exts: new Map(), dirs: new Map(), excluded: [], error: false, scanned: false, partial: false, shallow: 0 });
+  const CANCELLED = Symbol('cancelled');
+  // 작업 하나(p)를 중지 신호와 경쟁시킴. 끝나면 대기자를 지워 오래 걸리는 분석에서도 메모리가 쌓이지 않음
+  function raceCancel(job, p) {
+    if (job.cancelled) return Promise.resolve(CANCELLED);
+    let w;
+    const stop = new Promise((res) => { w = res; job.waiters.add(w); });
+    return Promise.race([p, stop]).finally(() => job.waiters.delete(w));
+  }
   const isExcludedDir = (name, opts) => opts.excludes.has(name.toLowerCase()) || (opts.skipHidden && name.startsWith('.'));
-
-  // 폴더 선택 창(File System Access API)으로 고른 폴더 읽기 — 빈 폴더도 포함
-  async function scanHandle(handle, opts, onProgress) {
-    const root = makeDir(handle.name);
-    const st = { files: 0, truncated: false };
-    const walk = async (h, node) => {
-      for await (const [name, entry] of h.entries()) {
-        if (st.files >= SCAN_MAX_FILES) { st.truncated = true; return; }
-        if (entry.kind === 'directory') {
-          if (isExcludedDir(name, opts)) { node.excluded.push(name); continue; }
-          const child = makeDir(name);
-          node.dirs.set(name, child);
-          await walk(entry, child);
-        } else {
-          if (opts.skipHidden && name.startsWith('.')) continue;
-          let size = 0;
-          if (opts.withStats) {
-            try { size = (await entry.getFile()).size; } catch (_) { /* 읽을 수 없는 파일은 0으로 */ }
-          }
-          node.files.push({ name, size });
-          if (++st.files % 250 === 0) onProgress(st.files);
-        }
-      }
-    };
-    await walk(handle, root);
-    return { root, truncated: st.truncated };
+  function addFile(node, name, size) {
+    node.files++;
+    node.size += size;
+    const dot = name.lastIndexOf('.');
+    if (dot > 0 && dot < name.length - 1) {
+      const ext = name.slice(dot + 1).toLowerCase();
+      node.exts.set(ext, (node.exts.get(ext) || 0) + 1);
+    }
   }
 
-  // <input webkitdirectory>로 고른 파일 목록에서 폴더 구조 만들기 — 빈 폴더는 브라우저가 알려주지 않음
-  function scanFileList(list, opts) {
+  // 폴더 선택 창(File System Access API)으로 고른 폴더 읽기 — 빈 폴더도 포함.
+  // 여러 폴더를 동시에 읽고, 파일 크기는 묶어서 읽어 대형 프로젝트도 빠르게 처리.
+  async function scanHandle(handle, opts, job, onProgress) {
+    const root = makeDir(handle.name);
+    const queue = [{ h: handle, node: root, depth: 0 }];
+    // 통계를 넣지 않으면 최대 깊이보다 깊은 폴더는 읽을 필요가 없음 (하위 폴더 수만 셈)
+    const shallowAt = opts.withStats ? Infinity : opts.maxDepth;
+    const st = { dirsDone: 0, dirsFound: 1, files: 0, errors: 0 };
+
+    const processDir = async ({ h, node, depth }) => {
+      const sized = [];
+      let complete = true;
+      try {
+        // 중지하면 응답 없는 드라이브에서도 바로 빠져나오도록 중지 신호와 경쟁시킴
+        const it = h.entries();
+        for (;;) {
+          const step = await raceCancel(job, it.next());
+          if (step === CANCELLED) {
+            complete = false;
+            if (it.return) it.return().catch(() => {});
+            break;
+          }
+          if (step.done) break;
+          const [name, entry] = step.value;
+          if (entry.kind === 'directory') {
+            if (isExcludedDir(name, opts)) { node.excluded.push(name); continue; }
+            if (depth >= shallowAt) { node.shallow++; continue; }
+            const child = makeDir(name);
+            node.dirs.set(name, child);
+            queue.push({ h: entry, node: child, depth: depth + 1 });
+            st.dirsFound++;
+          } else {
+            if (opts.skipHidden && name.startsWith('.')) continue;
+            st.files++;
+            if (opts.withSize) sized.push(entry);
+            else addFile(node, name, 0);
+          }
+        }
+      } catch (_) {
+        node.error = true;
+        st.errors++;
+      }
+      let i = 0;
+      for (; i < sized.length && !job.cancelled; i += SIZE_BATCH) {
+        const batch = sized.slice(i, i + SIZE_BATCH);
+        const sizes = await raceCancel(job, Promise.all(batch.map((f) => f.getFile().then((x) => x.size, () => 0))));
+        if (sizes === CANCELLED) break;
+        batch.forEach((f, k) => addFile(node, f.name, sizes[k]));
+      }
+      if (i < sized.length) {
+        // 중지로 크기를 못 읽은 파일도 개수에는 넣음
+        complete = false;
+        for (let k = i; k < sized.length; k++) addFile(node, sized[k].name, 0);
+      }
+      node.scanned = true;
+      node.partial = !complete;
+      st.dirsDone++;
+      onProgress(st);
+    };
+
+    await new Promise((resolve) => {
+      let active = 0;
+      const pump = () => {
+        while (!job.cancelled && active < SCAN_CONCURRENCY && queue.length) {
+          const item = queue.pop();
+          active++;
+          processDir(item).catch(() => { item.node.error = true; }).finally(() => { active--; pump(); });
+        }
+        if (active === 0 && (job.cancelled || !queue.length)) resolve();
+      };
+      pump();
+    });
+    return { root, dirs: st.dirsDone, files: st.files, errors: st.errors, cancelled: job.cancelled };
+  }
+
+  // <input webkitdirectory>로 고른 파일 목록에서 폴더 구조 만들기 — 빈 폴더는 브라우저가 알려주지 않음.
+  // 화면이 멈추지 않도록 나눠서 처리.
+  async function scanFileList(list, opts, job, onProgress) {
     let root = null;
-    let n = 0;
-    for (const f of list) {
-      if (n >= SCAN_MAX_FILES) return { root, truncated: true };
+    let dirs = 0;
+    let files = 0;
+    const total = list.length;
+    for (let i = 0; i < total; i++) {
+      if (job.cancelled) break;
+      if (i % 2000 === 0) {
+        onProgress(i, total);
+        await nextFrame();
+      }
+      const f = list[i];
       const parts = (f.webkitRelativePath || f.name).split('/').filter(Boolean);
       if (parts.length < 2) continue;
-      if (!root) root = makeDir(parts[0]);
+      if (!root) { root = makeDir(parts[0]); root.scanned = true; dirs = 1; }
       let node = root;
       let skip = false;
-      for (let i = 1; i < parts.length - 1; i++) {
-        const name = parts[i];
+      for (let j = 1; j < parts.length - 1; j++) {
+        const name = parts[j];
         if (isExcludedDir(name, opts)) {
           if (!node.excluded.includes(name)) node.excluded.push(name);
           skip = true;
           break;
         }
         let c = node.dirs.get(name);
-        if (!c) { c = makeDir(name); node.dirs.set(name, c); }
+        if (!c) { c = makeDir(name); c.scanned = true; node.dirs.set(name, c); dirs++; }
         node = c;
       }
       if (skip) continue;
       const fname = parts[parts.length - 1];
       if (opts.skipHidden && fname.startsWith('.')) continue;
-      node.files.push({ name: fname, size: f.size });
-      n++;
+      addFile(node, fname, opts.withSize ? f.size : 0);
+      files++;
     }
-    return { root, truncated: false };
+    onProgress(total, total);
+    if (root && job.cancelled) root.partial = true;
+    return { root, dirs, files, errors: 0, cancelled: job.cancelled };
   }
 
   function dirToTree(root, opts) {
+    // 하위 포함 합계 (깊은 폴더에서도 안전하도록 반복문으로 계산)
     const totals = new Map();
-    const total = (d) => {
-      if (totals.has(d)) return totals.get(d);
-      const r = { files: d.files.length, size: d.files.reduce((s, f) => s + f.size, 0), dirs: d.dirs.size };
-      for (const c of d.dirs.values()) {
-        const t = total(c);
+    const order = [];
+    const st = [root];
+    while (st.length) {
+      const d = st.pop();
+      order.push(d);
+      for (const c of d.dirs.values()) if (c.scanned) st.push(c);
+    }
+    const readKids = (d) => [...d.dirs.values()].filter((c) => c.scanned);
+    for (let i = order.length - 1; i >= 0; i--) {
+      const d = order[i];
+      const kidsRead = readKids(d);
+      const r = { files: d.files, size: d.size, dirs: kidsRead.length };
+      for (const c of kidsRead) {
+        const t = totals.get(c);
         r.files += t.files;
         r.size += t.size;
         r.dirs += t.dirs;
       }
       totals.set(d, r);
-      return r;
-    };
+    }
+
     let count = 0;
     let truncated = false;
     const conv = (d, depth) => {
       count++;
       const o = { name: d.name };
       const attrs = {};
+      const t = totals.get(d);
       if (opts.withStats) {
-        const t = total(d);
-        attrs['파일'] = `${d.files.length}개` + (t.files !== d.files.length ? ` (하위 포함 ${t.files}개)` : '');
-        attrs['크기'] = formatBytes(t.size);
-        const ext = topExtensions(d.files);
+        attrs['파일'] = `${fmt(d.files)}개` + (t.files !== d.files ? ` (하위 포함 ${fmt(t.files)}개)` : '');
+        if (opts.withSize) attrs['크기'] = formatBytes(t.size);
+        const ext = topExtensions(d.exts);
         if (ext) attrs['주요 확장자'] = ext;
       }
       if (d.excluded.length) attrs['제외한 폴더'] = d.excluded.join(', ');
-      const kids = [...d.dirs.values()].sort((a, b) => a.name.localeCompare(b.name, 'ko'));
+      if (d.error) attrs['읽기 오류'] = '일부 항목을 읽지 못했어요';
+      if (d.partial) attrs['분석 상태'] = '중지해서 일부만 읽었어요';
+      const unread = d.dirs.size - readKids(d).length;
+      if (unread) attrs['읽지 않은 하위 폴더'] = `${fmt(unread)}개 (중지됨)`;
+      const kids = readKids(d).sort((a, b) => a.name.localeCompare(b.name, 'ko'));
       if (kids.length && depth >= opts.maxDepth) {
-        attrs['하위 폴더'] = `${total(d).dirs}개 (깊이 제한으로 생략)`;
+        attrs['하위 폴더'] = `${fmt(t.dirs)}개 (깊이 제한으로 생략)`;
+      } else if (d.shallow) {
+        // 빠른 분석: 깊이 제한 아래는 읽지 않아 바로 아래 개수만 앎
+        attrs['하위 폴더'] = `${fmt(d.shallow)}개 이상 (깊이 제한으로 생략)`;
       }
       if (Object.keys(attrs).length) o.attrs = attrs;
       if (kids.length && depth < opts.maxDepth) {
         o.children = [];
         for (const k of kids) {
-          if (count >= SCAN_MAX_NODES) {
+          if (count >= TREE_MAX_NODES) {
             truncated = true;
-            attrs['하위 폴더'] = `일부 생략 (최대 ${SCAN_MAX_NODES}개 도달)`;
+            attrs['하위 폴더'] = `일부 생략 (최대 ${fmt(TREE_MAX_NODES)}개 도달)`;
             o.attrs = attrs;
             break;
           }
@@ -1475,30 +2104,151 @@
     return { tree, count, truncated };
   }
 
+  // ---------- 진행률 표시 ----------
+  let lastProgressAt = 0;
+  function showProgress(on) {
+    $('#scan-progress').hidden = !on;
+  }
+  function setProgress(ratio, text, force = false) {
+    const now = performance.now();
+    if (!force && now - lastProgressAt < 80) return; // 너무 자주 그리지 않음
+    lastProgressAt = now;
+    const bar = $('#scan-bar');
+    if (ratio == null) {
+      bar.classList.add('indeterminate');
+      $('#scan-fill').style.width = ''; // 이전 폭이 남지 않도록
+      bar.removeAttribute('aria-valuenow');
+    } else {
+      const pct = Math.round(clamp(ratio, 0, 1) * 100);
+      bar.classList.remove('indeterminate');
+      $('#scan-fill').style.width = pct + '%';
+      bar.setAttribute('aria-valuenow', String(pct));
+      text = `${pct}% · ${text}`;
+    }
+    $('#scan-progress-text').textContent = text;
+  }
+  const elapsed = (job) => {
+    const s = Math.round((performance.now() - job.start) / 1000);
+    return s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`;
+  };
+
   function setScanStatus(text, isError = false) {
     const s = $('#scan-status');
     s.textContent = text;
     s.classList.toggle('error', isError);
   }
 
-  function finishScan(result, opts) {
-    if (!result.root) {
-      setScanStatus('읽을 수 있는 파일이 없어요. 이 브라우저는 빈 폴더를 읽지 못해요. (Chrome·Edge에서는 빈 폴더도 읽어요)', true);
-      return;
-    }
-    const { tree, count, truncated } = dirToTree(result.root, opts);
-    $('#tree-text').value = JSON.stringify(tree, null, 2);
+  // ---------- 결과를 입력창에 ----------
+  const treeText = $('#tree-text');
+  const TREE_PLACEHOLDER = treeText.placeholder;
+  let pendingTree = null; // 입력창에 다 보여 주지 못한 큰 분석 결과
+
+  // 입력창 내용만 바꿈. 보관 중인 큰 분석 결과(pendingTree)는 입력창을 비우면 다시 쓰이도록 남겨 둠
+  function setTreeText(text) {
+    treeText.value = text;
     $('#tree-error').textContent = '';
-    const notes = [];
-    if (truncated) notes.push(`폴더가 많아 ${SCAN_MAX_NODES}개까지만 넣었어요`);
-    if (result.truncated) notes.push(`파일이 많아 ${SCAN_MAX_FILES.toLocaleString()}개까지만 읽었어요`);
-    setScanStatus(`'${result.root.name}' 분석 완료: 폴더 ${count}개${notes.length ? ' · ' + notes.join(' · ') : ''}. 아래 JSON을 확인한 뒤 [캔버스에 띄우기]를 누르세요.`);
   }
 
-  let scanning = false;
-  async function pickLocalFolder() {
-    if (scanning) return;
+  // 분석 결과를 입력창에 넣음. keepTyped면 입력창은 그대로 두고 결과만 보관
+  // 들여쓰기 없이 문자열로 만듦 (너무 커서 실패하면 null)
+  function compactJSON(v) {
+    try { return JSON.stringify(v); } catch (_) { return null; }
+  }
+  // 작을 때만 보기 좋게 들여쓰기 (들여쓰면 크기가 몇 배로 커져 문자열 한도를 넘을 수 있음)
+  function prettyJSON(v, compact) {
+    if (compact == null || compact.length > PREVIEW_MAX_CHARS / 2) return compact;
+    try { return JSON.stringify(v, null, 2); } catch (_) { return compact; }
+  }
+
+  // 분석 결과를 입력창에 넣음. keepTyped면 입력창은 그대로 두고 결과만 보관
+  function setTreeOutput(tree, keepTyped) {
+    const compact = compactJSON(tree);
+    const text = prettyJSON(tree, compact);
+    if (text != null && text.length <= PREVIEW_MAX_CHARS && !keepTyped) {
+      pendingTree = null;
+      treeText.placeholder = TREE_PLACEHOLDER;
+      setTreeText(text);
+      return;
+    }
+    pendingTree = tree;
+    if (!keepTyped) treeText.value = '';
+    const size = compact != null ? formatBytes(compact.length) : '매우 큼';
+    treeText.placeholder = keepTyped
+      ? `분석 결과(${size})를 따로 보관했어요.\n입력창을 비우면 [캔버스에 띄우기]·[복사]·[파일로 저장]이 분석 결과를 써요.`
+      : `분석 결과가 커서(${size}) 입력창에 보여 주지 않아요.\n` +
+        '[캔버스에 띄우기]나 [파일로 저장]을 바로 쓸 수 있어요. 여기에 직접 입력하면 분석 결과 대신 입력한 JSON을 써요.';
+    $('#tree-error').textContent = '';
+  }
+
+  // 입력창에 글이 있으면 그 내용을, 비어 있으면 보관 중인 분석 결과를 씀 (큰 결과는 들여쓰기 없이)
+  function currentTreeJSON() {
+    const typed = treeText.value.trim();
+    if (typed) return typed;
+    if (!pendingTree) return '';
+    const compact = compactJSON(pendingTree);
+    if (compact == null) throw new Error('결과가 너무 커서 JSON 문자열로 만들 수 없어요. 최대 깊이나 제외할 폴더를 정해 다시 분석해 주세요.');
+    return prettyJSON(pendingTree, compact);
+  }
+
+  function finishScan(result, opts, job) {
+    const { tree, count, truncated } = dirToTree(result.root, opts);
+    // 분석하는 동안 입력창을 고쳤다면 덮어쓰지 않고 결과만 보관
+    const typedDuringScan = treeText.value !== job.textAtStart && treeText.value.trim() !== '';
+    setTreeOutput(tree, typedDuringScan);
+    const notes = [];
+    if (typedDuringScan) notes.push('분석 중에 입력창을 고쳐서 결과는 따로 보관했어요 (입력창을 비우면 분석 결과를 써요)');
+    if (result.cancelled) notes.push('중지해서 읽은 곳까지만 담았어요');
+    if (truncated) notes.push(`폴더가 너무 많아 ${fmt(TREE_MAX_NODES)}개까지만 담았어요`);
+    if (result.errors) notes.push(`읽지 못한 폴더 ${fmt(result.errors)}개`);
+    if (count > CANVAS_MAX_NODES) notes.push(`캔버스에는 위쪽 폴더부터 ${fmt(CANVAS_MAX_NODES)}개까지 띄워요`);
+    setScanStatus(
+      `'${result.root.name}' 분석 ${result.cancelled ? '중지' : '완료'} (${elapsed(job)}): ` +
+      `폴더 ${fmt(result.dirs)}개 · 파일 ${fmt(result.files)}개 → JSON 폴더 ${fmt(count)}개` +
+      (notes.length ? ` · ${notes.join(' · ')}` : '') +
+      '. 아래 JSON을 확인한 뒤 [캔버스에 띄우기]를 누르세요.'
+    );
+  }
+
+  let scanJob = null;
+  async function runScan(scanFn) {
+    if (scanJob) return;
     const opts = readScanOptions();
+    const job = { cancelled: false, start: performance.now(), ratio: 0 };
+    job.waiters = new Set();
+    job.cancel = () => {
+      job.cancelled = true;
+      for (const w of job.waiters) w(CANCELLED);
+      job.waiters.clear();
+    };
+    job.textAtStart = treeText.value;
+    scanJob = job;
+    $('#scan-btn').disabled = true;
+    $('#scan-cancel').disabled = false;
+    setScanStatus('');
+    showProgress(true);
+    setProgress(null, '폴더를 읽는 중…', true);
+    try {
+      const result = await scanFn(opts, job);
+      if (!result.root) {
+        setScanStatus(job.cancelled
+          ? '분석을 중지했어요.'
+          : '읽을 수 있는 파일이 없어요. 이 브라우저는 빈 폴더를 읽지 못해요. (Chrome·Edge에서는 빈 폴더도 읽어요)', !job.cancelled);
+        return;
+      }
+      setProgress(null, `결과를 정리하는 중… (폴더 ${fmt(result.dirs)}개)`, true);
+      await nextFrame();
+      finishScan(result, opts, job);
+    } catch (e) {
+      setScanStatus('분석 실패: ' + (e && e.message ? e.message : e), true);
+    } finally {
+      scanJob = null;
+      showProgress(false);
+      $('#scan-btn').disabled = false;
+    }
+  }
+
+  async function pickLocalFolder() {
+    if (scanJob) return;
     if (typeof window.showDirectoryPicker !== 'function') {
       $('#dir-input').click();
       return;
@@ -1508,22 +2258,16 @@
       handle = await window.showDirectoryPicker({ mode: 'read' });
     } catch (e) {
       if (e && e.name === 'AbortError') return; // 사용자가 취소
-      // 보안 정책 등으로 막히면 파일 선택 방식으로 대신
-      $('#dir-input').click();
+      // 보안 정책 등으로 막히면 파일 선택 방식으로 대신. 기다린 뒤에는 브라우저가 창 열기를 막을 수 있어 버튼으로 한 번 더 누르게 함
+      $('#scan-fallback').hidden = false;
+      setScanStatus('이 브라우저에서는 폴더를 바로 열 수 없어요. [다른 방식으로 폴더 선택]을 눌러 주세요. (빈 폴더는 보이지 않을 수 있어요)');
       return;
     }
-    scanning = true;
-    $('#scan-btn').disabled = true;
-    setScanStatus('분석 중…');
-    try {
-      const result = await scanHandle(handle, opts, (n) => setScanStatus(`분석 중… 파일 ${n.toLocaleString()}개`));
-      finishScan(result, opts);
-    } catch (e) {
-      setScanStatus('분석 실패: ' + (e && e.message ? e.message : e), true);
-    } finally {
-      scanning = false;
-      $('#scan-btn').disabled = false;
-    }
+    runScan((opts, job) => scanHandle(handle, opts, job, (st) => {
+      // 찾은 폴더 중 읽은 비율 (새 폴더가 계속 발견되므로 뒤로 가지 않게 최댓값 유지)
+      job.ratio = Math.max(job.ratio, Math.min(0.99, st.dirsDone / st.dirsFound));
+      setProgress(job.ratio, `폴더 ${fmt(st.dirsDone)} / ${fmt(st.dirsFound)}개 · 파일 ${fmt(st.files)}개 · ${elapsed(job)}`);
+    }));
   }
 
   // ---------- 창 열기 / 버튼 ----------
@@ -1543,23 +2287,37 @@
   function applyTreeText() {
     const err = $('#tree-error');
     err.textContent = '';
-    const text = $('#tree-text').value.trim();
-    if (!text) {
-      err.textContent = 'JSON을 입력하거나 로컬 폴더를 분석해 주세요.';
-      return;
-    }
+    const text = treeText.value.trim();
     let parsed;
     try {
-      parsed = parseAnyJSON(text);
+      if (text) parsed = parseAnyJSON(text);
+      else if (pendingTree) parsed = { kind: 'tree', roots: parseTree(pendingTree) };
+      else {
+        err.textContent = 'JSON을 입력하거나 로컬 폴더를 분석해 주세요.';
+        return;
+      }
     } catch (e) {
       err.textContent = e instanceof SyntaxError ? 'JSON 문법 오류: ' + e.message : e.message;
       return;
     }
     const append = $('#tree-append').checked;
+    const room = append ? CANVAS_MAX_NODES - state.nodes.length : CANVAS_MAX_NODES;
+    if (room <= 0) {
+      err.textContent = `캔버스에 이미 폴더가 ${fmt(state.nodes.length)}개라 더 추가할 수 없어요. (최대 ${fmt(CANVAS_MAX_NODES)}개)`;
+      return;
+    }
+    let roots = null;
+    if (parsed.kind === 'tree') {
+      roots = prepareTreeForCanvas(parsed.roots, room);
+      if (!roots) return;
+    } else if (parsed.state.nodes.length > room) {
+      err.textContent = `이 파일은 폴더가 ${fmt(parsed.state.nodes.length)}개라 캔버스에 ${fmt(room)}개까지만 띄울 수 있어요.`;
+      return;
+    }
     if (!append && state.nodes.length && !confirm('현재 캔버스를 이 폴더 구조로 바꿀까요?\n(기존 내용을 남기려면 [기존 캔버스에 추가]를 체크하세요.)')) return;
     const before = state.nodes.length;
     if (parsed.kind === 'tree') {
-      loadTree(parsed.roots, append);
+      loadTree(roots, append);
     } else if (append) {
       mergeState(parsed.state);
     } else {
@@ -1572,19 +2330,24 @@
     }
     closeTreeModal();
     const added = append ? state.nodes.length - before : state.nodes.length;
-    toast(`폴더 ${added}개를 캔버스에 띄웠어요.`);
+    toast(`폴더 ${fmt(added)}개를 캔버스에 띄웠어요.`);
   }
 
   async function copyTreeText() {
-    const ta = $('#tree-text');
-    if (!ta.value) { toast('복사할 JSON이 없어요.'); return; }
+    let text;
+    try { text = currentTreeJSON(); } catch (e) { toast(e.message); return; }
+    if (!text) { toast('복사할 JSON이 없어요.'); return; }
     try {
-      await navigator.clipboard.writeText(ta.value);
+      await navigator.clipboard.writeText(text);
+      toast('JSON을 복사했어요.');
     } catch (_) {
-      ta.select();
-      document.execCommand('copy');
+      if (pendingTree && !treeText.value.trim()) {
+        toast('복사하지 못했어요. 결과가 크니 [파일로 저장]을 써 주세요.');
+        return;
+      }
+      treeText.select();
+      toast(document.execCommand('copy') ? 'JSON을 복사했어요.' : '복사하지 못했어요. 직접 선택해서 복사해 주세요.');
     }
-    toast('JSON을 복사했어요.');
   }
 
   $('#btn-tree').addEventListener('click', openTreeModal);
@@ -1592,28 +2355,32 @@
   $('#tree-cancel').addEventListener('click', closeTreeModal);
   $('#tree-apply').addEventListener('click', applyTreeText);
   $('#scan-btn').addEventListener('click', pickLocalFolder);
+  $('#scan-fallback').addEventListener('click', () => { if (!scanJob) $('#dir-input').click(); });
+  $('#scan-cancel').addEventListener('click', () => {
+    if (!scanJob) return;
+    scanJob.cancel();
+    $('#scan-cancel').disabled = true;
+    setProgress(null, '중지하는 중…', true);
+  });
+  $('#scan-stats').addEventListener('change', () => { $('#scan-size').disabled = !$('#scan-stats').checked; });
   $('#dir-input').addEventListener('change', (e) => {
-    const files = e.target.files;
-    if (files && files.length) {
-      const opts = readScanOptions();
-      setScanStatus('분석 중…');
-      finishScan(scanFileList(files, opts), opts);
-    }
+    const files = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
+    if (!files.length) return;
+    runScan((opts, job) => scanFileList(files, opts, job, (i, total) => {
+      setProgress(total ? i / total : 1, `파일 ${fmt(i)} / ${fmt(total)}개 정리 중 · ${elapsed(job)}`, i === total);
+    }));
   });
-  $('#tree-sample').addEventListener('click', () => {
-    $('#tree-text').value = JSON.stringify(SAMPLE_TREE, null, 2);
-    $('#tree-error').textContent = '';
-  });
+  $('#tree-sample').addEventListener('click', () => setTreeText(JSON.stringify(SAMPLE_TREE, null, 2)));
   $('#tree-from-canvas').addEventListener('click', () => {
     if (!state.nodes.length) { toast('캔버스가 비어 있어요.'); return; }
-    $('#tree-text').value = JSON.stringify(canvasToTree(), null, 2);
-    $('#tree-error').textContent = '';
+    setTreeText(JSON.stringify(canvasToTree(), null, 2));
     toast('현재 캔버스를 폴더 구조 JSON으로 바꿨어요. (자유 선 연결과 위치는 들어가지 않아요)');
   });
   $('#tree-copy').addEventListener('click', copyTreeText);
   $('#tree-save').addEventListener('click', () => {
-    const text = $('#tree-text').value.trim();
+    let text;
+    try { text = currentTreeJSON(); } catch (e) { toast(e.message); return; }
     if (!text) { toast('저장할 JSON이 없어요.'); return; }
     download(new Blob([text + '\n'], { type: 'application/json' }), `folder-tree-${stamp()}.json`);
   });
@@ -1634,4 +2401,17 @@
   }
 
   init();
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      heightCache.clear();
+      refresh();
+    });
+  }
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => {
+      viewW = canvas.clientWidth;
+      viewH = canvas.clientHeight;
+      scheduleRefresh();
+    }).observe(canvas);
+  }
 })();

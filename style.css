@@ -111,6 +111,38 @@ body {
   background-size: 24px 24px;
 }
 .canvas.panning { cursor: grabbing; }
+.canvas.panning .world { will-change: transform; }
+.block.probe { visibility: hidden; pointer-events: none; }
+
+/* 축소 보기: 많이 축소하면 블럭 대신 가벼운 그림으로 */
+.overview-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: none;
+  pointer-events: none;
+}
+.canvas.overview .overview-layer { display: block; }
+.overview-hint {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  padding: 5px 10px;
+  font-size: 12px;
+  color: #4b5563;
+  background: rgba(255, 255, 255, .92);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.canvas.overview .overview-hint { display: block; }
+.drag-layer { position: absolute; left: 0; top: 0; }
+/* 폴더가 아주 많을 때는 그림자·애니메이션을 빼서 가볍게 */
+.canvas.many .block { box-shadow: none; transition: none; }
 
 .world {
   position: absolute;
@@ -173,6 +205,7 @@ body {
   -webkit-user-select: none;
   cursor: grab;
   transition: box-shadow .15s, outline-color .15s;
+  contain: layout style;
 }
 .block:hover { box-shadow: 0 2px 4px rgba(15, 23, 42, .08), 0 8px 20px rgba(15, 23, 42, .1); }
 .block.selected { outline: 2.5px solid var(--c, var(--accent)); outline-offset: 3px; z-index: 2; }
@@ -475,7 +508,50 @@ body {
 .scan-opts .field:first-child { width: 96px; flex: none; }
 .scan-opts .grow { flex: 1; min-width: 0; }
 .check { display: flex; align-items: center; gap: 6px; font-size: 13px; margin-bottom: 6px; cursor: pointer; }
-.scan-status { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.check.sub { margin-left: 22px; }
+.check:has(input:disabled) { opacity: .55; cursor: default; }
+.scan-status { font-size: 12px; color: var(--muted); line-height: 1.5; margin: 8px 0 0; }
+.scan-status:empty { display: none; }
+
+/* 분석 진행률 */
+.progress { margin-top: 10px; }
+.progress-track {
+  position: relative;
+  height: 10px;
+  background: #e8ecf3;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, #4f7cff, #7c9bff);
+  border-radius: inherit;
+  transition: width .2s ease-out;
+}
+.progress-track.indeterminate .progress-fill {
+  position: absolute;
+  top: 0;
+  width: 35% !important; /* 진행 중(불확정)일 때는 이전 폭과 상관없이 */
+  animation: progress-slide 1.1s ease-in-out infinite;
+}
+@keyframes progress-slide {
+  from { left: -35%; }
+  to { left: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-track.indeterminate .progress-fill { animation-duration: 3s; }
+}
+.progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .scan-status.error { color: var(--danger); }
 .input.code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
