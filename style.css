@@ -660,3 +660,21 @@ body {
 
 /* 블럭을 끄는 동안 패널 조작 막기 (끌기와 다른 편집이 섞이지 않도록) */
 body.node-dragging .panel { pointer-events: none; }
+
+/* ---------- 접힌 폴더 표시 ---------- */
+.b-fold {
+  position: absolute;
+  top: -11px;
+  right: 10px;
+  padding: 1px 8px;
+  font: 700 11.5px/1.5 var(--font);
+  color: #fff;
+  background: var(--c, var(--accent));
+  border: 2px solid #fff;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .2);
+  font-variant-numeric: tabular-nums;
+}
+.b-fold.open { background: #fff; color: var(--c, var(--accent)); border-color: var(--c, var(--accent)); padding: 0 7px; }
+.b-fold:hover { filter: brightness(1.08); }

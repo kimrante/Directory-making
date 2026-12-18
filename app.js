@@ -69,6 +69,53 @@
   const isSel = (id) => !!selected &&
     ((selected.type === 'node' && selected.id === id) || (selected.type === 'multi' && selected.ids.has(id)));
 
+  // ---------- 표시 깊이 (루트에서 N단계까지만 보이고 나머지는 접기) ----------
+  // state.view.depth: 0이면 전체, N이면 루트(1단계)부터 N단계까지.
+  // state.view.open: 깊이와 상관없이 하위 폴더를 펼쳐 둔 폴더 id
+  // state.view.closed: 깊이와 상관없이 하위 폴더를 접어 둔 폴더 id (더블클릭)
+  let visCache = null;
+  function visInfo() {
+    ensureIndex();
+    const depth = state.view.depth || 0;
+    const open = state.view.open || [];
+    const closed = state.view.closed || [];
+    const key = `${depth}|${open.join(',')}|${closed.join(',')}|${idxVer}|${idxLen}`;
+    if (visCache && visCache.key === key && visCache.nodes === state.nodes) return visCache;
+    const hidden = new Set();
+    const folded = new Map(); // 접힌 폴더 id → 숨은 하위 폴더 수
+    const opened = new Set();  // 깊이보다 깊지만 펼쳐 둔 폴더
+    const level = new Map();
+    if (depth || closed.length) {
+      const openSet = new Set(open);
+      const closedSet = new Set(closed);
+      const queue = state.nodes.filter((n) => !n.parentId || !nodeIndex.has(n.parentId)).map((n) => [n, 1]);
+      for (const [n] of queue) level.set(n.id, 1);
+      for (let i = 0; i < queue.length; i++) {
+        const [n, lv] = queue[i];
+        const kids = childrenOf(n.id);
+        if (!kids.length) continue;
+        const beyond = depth && lv >= depth;
+        const showKids = !closedSet.has(n.id) && (!beyond || openSet.has(n.id));
+        if (showKids && beyond) opened.add(n.id);
+        for (const k of kids) {
+          if (level.has(k.id)) continue;
+          level.set(k.id, lv + 1);
+          if (showKids) queue.push([k, lv + 1]);
+        }
+        if (!showKids) {
+          const sub = withDescendants([n.id]);
+          sub.delete(n.id);
+          for (const id of sub) hidden.add(id);
+          folded.set(n.id, sub.size);
+        }
+      }
+    }
+    visCache = { key, nodes: state.nodes, hidden, folded, opened, level };
+    return visCache;
+  }
+  const isHidden = (id) => visInfo().hidden.has(id);
+  const visibleNodes = () => { const h = visInfo().hidden; return h.size ? state.nodes.filter((n) => !h.has(n.id)) : state.nodes; };
+
   // 폴더들과 그 하위 폴더 전부
   function withDescendants(ids) {
     const out = new Set(ids);
@@ -207,6 +254,9 @@
         x: Number.isFinite(+v.x) ? +v.x : 80,
         y: Number.isFinite(+v.y) ? +v.y : 80,
         scale: Number.isFinite(+v.scale) ? clamp(+v.scale, MIN_SCALE, MAX_SCALE) : 1,
+        depth: Number.isInteger(+v.depth) && +v.depth > 0 ? Math.min(+v.depth, 99) : 0,
+        open: Array.isArray(v.open) ? v.open.filter((id) => typeof id === 'string' && map.has(id)) : [],
+        closed: Array.isArray(v.closed) ? v.closed.filter((id) => typeof id === 'string' && map.has(id)) : [],
       },
     };
   }
@@ -294,7 +344,7 @@
     const keep = new Set();
     if (!ov) {
       const r = viewRect();
-      for (const n of state.nodes) if (boxIn(box(n.id), r)) keep.add(n.id);
+      for (const n of visibleNodes()) if (boxIn(box(n.id), r)) keep.add(n.id);
     }
     for (const id of [...blockEls.keys()]) if (!keep.has(id)) unmount(id);
     const frag = document.createDocumentFragment();
@@ -311,6 +361,7 @@
     blocksLayer.innerHTML = '';
     selEls = new Set();
     canvas.classList.toggle('many', state.nodes.length > 800);
+    depthSelect.value = String(state.view.depth || 0);
     applyView();
     refresh();
     $('#empty-hint').classList.toggle('show', state.nodes.length === 0);
@@ -340,8 +391,9 @@
     // 선
     ctx.lineWidth = 1.5 * px;
     ctx.globalAlpha = 0.7;
+    const hid = visInfo().hidden;
     for (const n of state.nodes) {
-      if (!n.parentId) continue;
+      if (!n.parentId || hid.has(n.id)) continue;
       const p = byId(n.parentId);
       if (!p) continue;
       const a = box(p.id);
@@ -357,7 +409,7 @@
     ctx.strokeStyle = '#8b93a7';
     ctx.setLineDash([5 * px, 4 * px]);
     for (const l of state.links) {
-      if (!byId(l.from) || !byId(l.to)) continue;
+      if (!byId(l.from) || !byId(l.to) || hid.has(l.from) || hid.has(l.to)) continue;
       const a = box(l.from);
       const b = box(l.to);
       if (!pairIn(a, b, r)) continue;
@@ -376,6 +428,7 @@
     ctx.textBaseline = 'middle';
     ctx.lineWidth = px;
     for (const n of state.nodes) {
+      if (hid.has(n.id)) continue;
       const b = box(n.id);
       if (!boxIn(b, r)) continue;
       ctx.fillStyle = '#ffffff';
@@ -433,7 +486,7 @@
     const oy = (h - (y2 - y1) * k) / 2 - y1 * k;
     mmMap = { k, ox, oy };
     const sel = selIds();
-    for (const n of state.nodes) {
+    for (const n of visibleNodes()) {
       ctx.fillStyle = sel.has(n.id) ? '#1f2937' : n.color;
       ctx.fillRect(n.x * k + ox, n.y * k + oy, Math.max(1.5, NODE_W * k), Math.max(1.5, blockHeight(n) * k));
     }
@@ -477,6 +530,7 @@
   function nodeAt(wx, wy) {
     for (let i = state.nodes.length - 1; i >= 0; i--) {
       const n = state.nodes[i];
+      if (isHidden(n.id)) continue;
       const b = box(n.id);
       if (wx >= b.x && wx <= b.x + b.w && wy >= b.y && wy <= b.y + b.h) return n;
     }
@@ -494,6 +548,16 @@
       '<button class="b-add" type="button" title="하위 폴더 추가" aria-label="하위 폴더 추가">+</button>' +
       '<div class="b-handle" title="끌어서 다른 폴더와 선으로 연결"></div>';
     el.querySelector('.b-name').textContent = displayName(n);
+    const vi = visInfo();
+    const foldN = vi.folded.get(n.id);
+    if (foldN || vi.opened.has(n.id)) {
+      const fb = document.createElement('button');
+      fb.type = 'button';
+      fb.className = 'b-fold' + (foldN ? '' : ' open');
+      fb.textContent = foldN ? `▸ ${foldN.toLocaleString('ko-KR')}` : '▾ 접기';
+      fb.title = foldN ? `접힌 하위 폴더 ${foldN.toLocaleString('ko-KR')}개 · 눌러서 펼치기` : '다시 접기';
+      el.appendChild(fb);
+    }
     const owner = el.querySelector('.b-owner');
     if (n.owner.trim()) {
       owner.textContent = '👤 ' + n.owner.trim();
@@ -582,8 +646,9 @@
     const ov = isOverview();
     const r = viewRect();
     // 상하위(트리) 연결 — 화면에 보이는 것만 (축소 보기에서는 캔버스에 그림)
+    const hid = visInfo().hidden;
     for (const n of state.nodes) {
-      if (ov || !n.parentId) continue;
+      if (ov || !n.parentId || hid.has(n.id)) continue;
       const p = byId(n.parentId);
       if (!p) continue;
       const a = box(p.id);
@@ -593,7 +658,7 @@
     }
     // 자유 선 연결
     for (const l of state.links) {
-      if (ov || !byId(l.from) || !byId(l.to)) continue;
+      if (ov || !byId(l.from) || !byId(l.to) || hid.has(l.from) || hid.has(l.to)) continue;
       const a = box(l.from);
       const b = box(l.to);
       if (!pairIn(a, b, r)) continue;
@@ -729,7 +794,7 @@
     for (const sid of d.sub) {
       const n = byId(sid);
       if (!n) continue;
-      if (!blockEls.has(sid) && boxIn(box(sid), r)) {
+      if (!blockEls.has(sid) && !isHidden(sid) && boxIn(box(sid), r)) {
         mount(n, dragLayer);
         const el = blockEls.get(sid);
         el.style.left = d.orig.get(sid).x + 'px';
@@ -827,7 +892,7 @@
 
   function bounds() {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const n of state.nodes) {
+    for (const n of visibleNodes()) {
       const b = box(n.id);
       minX = Math.min(minX, b.x);
       minY = Math.min(minY, b.y);
@@ -853,6 +918,66 @@
     v.y = r.height / 2 - (b.minY + b.h / 2) * s;
     applyView();
     save();
+  }
+
+  // ================= 표시 깊이 / 펼치기 =================
+  function applyVisibility() {
+    // 숨은 폴더는 선택에서 뺌
+    const sel = selIds();
+    if (sel.size && [...sel].some((id) => isHidden(id))) selectNodes([...sel].filter((id) => !isHidden(id)));
+    render();
+    renderPanel();
+    save();
+  }
+  function setDepth(depth, quiet) {
+    state.view.depth = depth;
+    state.view.open = [];
+    state.view.closed = [];
+    depthSelect.value = String(depth);
+    applyVisibility();
+    if (!quiet) {
+      const f = visInfo().folded;
+      let total = 0;
+      for (const c of f.values()) total += c;
+      toast(depth ? `${depth}단계까지 보여요.${total ? ` 하위 폴더 ${total.toLocaleString('ko-KR')}개를 접었어요.` : ''}` : '모든 폴더를 보여요.');
+    }
+  }
+  // 폴더 하나의 하위를 접거나 펼침 (▸ 표시를 누르거나 블럭을 더블클릭)
+  function toggleOpen(id) {
+    if (!childrenOf(id).length) { toast('하위 폴더가 없어요.'); return; }
+    const vi = visInfo();
+    const open = new Set(state.view.open || []);
+    const closed = new Set(state.view.closed || []);
+    if (vi.folded.has(id)) {
+      // 펼치기: 직접 접어 둔 것이면 풀고, 깊이 때문에 접힌 것이면 펼쳐 둠
+      if (closed.has(id)) closed.delete(id);
+      else open.add(id);
+    } else if (open.has(id)) {
+      // 깊이보다 깊은데 펼쳐 둔 폴더: 이 아래에서 펼쳐 둔 것까지 함께 정리
+      for (const d of withDescendants([id])) open.delete(d);
+    } else {
+      closed.add(id);
+    }
+    state.view.open = [...open];
+    state.view.closed = [...closed];
+    applyVisibility();
+  }
+  // 새로 만들거나 옮긴 폴더가 접혀 숨으면 보이도록 상위 폴더를 펼침
+  function reveal(id) {
+    if (!isHidden(id)) return false;
+    const open = new Set(state.view.open || []);
+    const closed = new Set(state.view.closed || []);
+    let n = byId(id);
+    const seen = new Set();
+    while (n && n.parentId && !seen.has(n.id)) {
+      seen.add(n.id);
+      open.add(n.parentId);
+      closed.delete(n.parentId);
+      n = byId(n.parentId);
+    }
+    state.view.open = [...open];
+    state.view.closed = [...closed];
+    return true;
   }
 
   // ================= 되돌리기 / 다시 하기 =================
@@ -967,6 +1092,8 @@
     checkpoint();
     const pos = nextChildPos(p);
     const n = addNode({ parentId: pid, color: p.color, x: pos.x, y: pos.y });
+    touchStructure();
+    reveal(n.id);
     render();
     select({ type: 'node', id: n.id }, true);
     save();
@@ -1013,10 +1140,12 @@
       moveByOption(id, pos.x - n.x, pos.y - n.y);
       done.push(n);
     }
-    refresh();
+    const hiddenNow = done.filter((n) => isHidden(n.id)).length;
+    if (hiddenNow) render(); else refresh();
     renderPanel();
     save();
-    if (done.length === 1) toast(`'${displayName(done[0])}' → '${displayName(t)}' 의 하위 폴더로 붙였어요.`);
+    if (hiddenNow) toast(`'${displayName(t)}' 아래로 붙였어요. 표시 깊이 때문에 접혀 있어요. (▸ 표시를 눌러 펼치기)`);
+    else if (done.length === 1) toast(`'${displayName(done[0])}' → '${displayName(t)}' 의 하위 폴더로 붙였어요.`);
     else if (done.length > 1) toast(`폴더 ${done.length.toLocaleString('ko-KR')}개를 '${displayName(t)}' 의 하위 폴더로 붙였어요.`);
     else if (blocked) toast('자기 하위 폴더 안으로는 넣을 수 없어요.');
   }
@@ -1153,11 +1282,14 @@
   function layoutAll(roots = state.nodes.filter((n) => !n.parentId), startX = 0, startY = 0) {
     const GAP_X = 70, GAP_Y = 18, ROOT_GAP = 50;
     const visiting = new Set();
+    const vi = visInfo();
+    const foldedBefore = new Map();
+    for (const id of vi.folded.keys()) { const f = byId(id); foldedBefore.set(id, { x: f.x, y: f.y }); }
     const place = (n, x, y0) => {
       visiting.add(n.id);
       const b = box(n.id);
       n.x = x;
-      const kids = childrenOf(n.id).filter((k) => !visiting.has(k.id));
+      const kids = childrenOf(n.id).filter((k) => !visiting.has(k.id) && !vi.hidden.has(k.id));
       if (!kids.length) { n.y = y0; return b.h; }
       let cy = y0;
       for (const k of kids) cy += place(k, x + b.w + GAP_X, cy) + GAP_Y;
@@ -1171,6 +1303,19 @@
     };
     let y = startY;
     for (const r of roots) y += place(r, startX, y) + ROOT_GAP;
+    // 접힌 폴더의 숨은 하위 폴더는 상위가 옮겨진 만큼 함께 옮김 (펼쳤을 때 모양 유지)
+    for (const [id, o] of foldedBefore) {
+      const f = byId(id);
+      const dx = f.x - o.x;
+      const dy = f.y - o.y;
+      if (!dx && !dy) continue;
+      for (const d of withDescendants([id])) {
+        if (d === id) continue;
+        const dn = byId(d);
+        dn.x = Math.round(dn.x + dx);
+        dn.y = Math.round(dn.y + dy);
+      }
+    }
     for (const n of state.nodes) {
       const el = blockEls.get(n.id);
       if (el) { el.style.left = n.x + 'px'; el.style.top = n.y + 'px'; }
@@ -1305,6 +1450,10 @@
       el('div', { class: 'actions' },
         el('button', { class: 'btn', type: 'button', text: '＋ 하위 폴더', onclick: () => addChild(n.id) }),
         el('button', { class: 'btn', type: 'button', text: '⧉ 복제', title: '복제 (Ctrl+D)', onclick: () => duplicateNodes([n.id]) }),
+        kids.length ? el('button', {
+          class: 'btn', type: 'button', text: visInfo().folded.has(n.id) ? '▸ 하위 펼치기' : '▾ 하위 접기', title: '블럭을 더블클릭해도 돼요',
+          onclick: () => toggleOpen(n.id),
+        }) : null,
         kids.length ? el('button', {
           class: 'btn', type: 'button', text: '하위 폴더까지 선택', title: '이 폴더와 하위 폴더를 모두 선택 (이름 일괄 변경 등)',
           onclick: () => selectNodes(withDescendants([n.id])),
@@ -1451,6 +1600,7 @@
         <li><b>속성 적기</b> — 블럭을 클릭하면 이 패널에서 이름, 담당자, 키:값 속성을 적을 수 있어요.</li>
         <li><b>여러 개 선택</b> — 빈 곳을 <b>왼쪽 버튼으로 끌면</b> 사각형 안의 폴더가 선택돼요. <kbd>Shift</kbd>/<kbd>Ctrl</kbd>+클릭으로 더하거나 빼고, 선택한 블럭을 끌면 함께 움직여요. 터치 기기는 아래 <b>⬚ 선택</b> 모드를 켜고 끌거나 눌러요.</li>
         <li><b>화면 이동</b> — <b>오른쪽 버튼</b>(또는 휠 버튼, <kbd>Space</kbd>+끌기)으로 끌면 블럭 위에서도 이동. 터치는 한 손가락으로 끌기. 휠이나 두 손가락으로 확대·축소, 왼쪽 위 미니맵을 눌러 바로 이동.</li>
+        <li><b>접기·펼치기</b> — 블럭을 <b>더블클릭</b>하면 하위 폴더를 접거나 펼쳐요. 상단 <b>표시 깊이</b>로 루트에서 몇 단계까지만 보이게 할 수 있고, 접힌 폴더의 <b>▸ 숫자</b>를 누르면 펼쳐져요.</li>
         <li><b>하위 폴더 함께 이동</b> — 상단 설정을 끄면 선택한 블럭만 움직여요. (상하위 관계는 그대로)</li>
       </ol>
       <h3>단축키</h3>
@@ -1549,7 +1699,7 @@
       const b = toWorld(d.ex, d.ey);
       const r = { x1: Math.min(a.x, b.x), y1: Math.min(a.y, b.y), x2: Math.max(a.x, b.x), y2: Math.max(a.y, b.y) };
       const ids = d.add ? new Set(selIds()) : new Set();
-      for (const n of state.nodes) if (boxIn(box(n.id), r)) ids.add(n.id);
+      for (const n of visibleNodes()) if (boxIn(box(n.id), r)) ids.add(n.id);
       selectNodes(ids);
     } else if (d.type === 'link') {
       tempLink = null;
@@ -1602,7 +1752,7 @@
       canvas.focus({ preventScroll: true });
       return;
     }
-    if (t.closest('.b-add')) return;
+    if (t.closest('.b-add') || t.closest('.b-fold')) return;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointers.size === 2) {
@@ -1732,6 +1882,12 @@
   canvas.addEventListener('pointercancel', (e) => onPointerEnd(e, true));
 
   canvas.addEventListener('click', (e) => {
+    const fold = e.target.closest('.b-fold');
+    if (fold) {
+      e.stopPropagation();
+      toggleOpen(fold.closest('.block').dataset.id);
+      return;
+    }
     const add = e.target.closest('.b-add');
     if (add) {
       e.stopPropagation();
@@ -1742,6 +1898,12 @@
   canvas.addEventListener('dblclick', (e) => {
     // 포인터 캡처 때문에 e.target이 캔버스로 바뀔 수 있으므로, 실제 좌표 아래 요소로 확인
     const under = document.elementsFromPoint(e.clientX, e.clientY);
+    // 블럭 더블클릭: 하위 폴더 접기/펼치기 (버튼·손잡이 위는 제외)
+    const top = under.find((u) => u.closest && u.closest('.block'));
+    if (top && !top.closest('.b-add, .b-handle, .b-fold') && blocksLayer.contains(top.closest('.block'))) {
+      toggleOpen(top.closest('.block').dataset.id);
+      return;
+    }
     if (under.some((u) => u.closest && (u.closest('.block') || u.closest('.zoom') || u.closest('.link-hit') || u.closest('.minimap')))) return;
     if (isOverview()) {
       // 축소 보기: 더블클릭한 곳을 100%로 확대
@@ -1789,7 +1951,7 @@
       if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
       if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); redo(); return; }
       if (k === 'd') { e.preventDefault(); if (selIds().size) duplicateNodes(selIds()); return; }
-      if (k === 'a') { e.preventDefault(); selectNodes(state.nodes.map((n) => n.id)); return; }
+      if (k === 'a') { e.preventDefault(); selectNodes(visibleNodes().map((n) => n.id)); return; }
     }
     // 버튼 등 다른 요소에 포커스가 있으면 키보드 기본 동작(Tab 이동 등)을 그대로 둠
     if (active && active !== document.body && active !== canvas) return;
@@ -2012,8 +2174,9 @@
 
     // 트리 선
     ctx.lineWidth = 2.2;
+    const hid = visInfo().hidden; // 접힌 폴더는 화면처럼 빼고 저장
     for (const n of state.nodes) {
-      if (!n.parentId || !byId(n.parentId)) continue;
+      if (!n.parentId || !byId(n.parentId) || hid.has(n.id)) continue;
       const p = byId(n.parentId);
       ctx.strokeStyle = p.color;
       ctx.globalAlpha = 0.8;
@@ -2022,7 +2185,7 @@
     ctx.globalAlpha = 1;
     // 자유 연결
     for (const l of state.links) {
-      if (!byId(l.from) || !byId(l.to)) continue;
+      if (!byId(l.from) || !byId(l.to) || hid.has(l.from) || hid.has(l.to)) continue;
       const cv = curve(box(l.from), box(l.to));
       ctx.strokeStyle = '#8b93a7';
       ctx.setLineDash([7, 5]);
@@ -2054,6 +2217,7 @@
     // 블럭
     const s = state.view.scale;
     for (const n of state.nodes) {
+      if (hid.has(n.id)) continue;
       const bx = box(n.id);
       let blockEl = blockEls.get(n.id);
       if (!blockEl) {
@@ -2141,6 +2305,12 @@
   $('#btn-clear').addEventListener('click', () => {
     if (state.nodes.length && !confirm('캔버스를 모두 비울까요? (필요하면 먼저 JSON으로 내보내 두세요.)')) return;
     applyTemplate(TEMPLATES.find((t) => t.id === 'empty'));
+  });
+  const depthSelect = $('#depth-select');
+  for (let i = 1; i <= 10; i++) depthSelect.append(el('option', { value: String(i), text: i === 1 ? '1단계 (루트만)' : `${i}단계까지` }));
+  depthSelect.addEventListener('change', () => {
+    setDepth(parseInt(depthSelect.value, 10) || 0);
+    depthSelect.blur();
   });
   $('#btn-undo').addEventListener('click', undo);
   $('#btn-redo').addEventListener('click', redo);

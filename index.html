@@ -23,6 +23,9 @@
       </select>
       <button class="btn" id="btn-tree" type="button" title="로컬 폴더를 분석하거나 JSON으로 폴더 구조를 입력">🧭 폴더 구조 JSON</button>
       <button class="btn" id="btn-layout" type="button" title="트리 구조에 맞춰 블럭을 자동으로 정렬">↹ 자동 정렬</button>
+      <select class="btn" id="depth-select" aria-label="표시 깊이" title="루트에서 몇 단계까지 보일지 (나머지는 접기)">
+        <option value="0">🔽 전체 보기</option>
+      </select>
       <label class="btn toggle" title="끄면 선택한 블럭만 움직여요 (상하위 관계는 그대로)"><input type="checkbox" id="opt-move-kids" checked> 하위 폴더 함께 이동</label>
       <span class="sep" aria-hidden="true"></span>
       <button class="btn" id="btn-import" type="button">📂 JSON 불러오기</button>
