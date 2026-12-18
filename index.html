@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Directory Policy</title>
+  <meta name="description" content="폴더를 블럭처럼 끌어다 조립하는 마인드맵 형식의 디렉터리 정책 설계 도구">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">🗂️</span>
+      <span class="brand-name">Directory Policy</span>
+    </div>
+    <nav class="tools" aria-label="도구 모음">
+      <button class="btn primary" id="btn-add" type="button">＋ 폴더 추가</button>
+      <select class="btn" id="tpl-select" aria-label="템플릿 불러오기">
+        <option value="">📋 템플릿…</option>
+      </select>
+      <button class="btn" id="btn-layout" type="button" title="트리 구조에 맞춰 블럭을 자동으로 정렬">↹ 자동 정렬</button>
+      <span class="sep" aria-hidden="true"></span>
+      <button class="btn" id="btn-import" type="button">📂 JSON 불러오기</button>
+      <button class="btn" id="btn-export" type="button">💾 JSON 내보내기</button>
+      <button class="btn" id="btn-png" type="button">🖼️ PNG 저장</button>
+      <span class="sep" aria-hidden="true"></span>
+      <button class="btn danger-ghost" id="btn-clear" type="button">새로 만들기</button>
+      <input type="file" id="file-input" accept=".json,application/json" hidden>
+    </nav>
+    <span class="status" id="status" aria-live="polite"></span>
+  </header>
+
+  <main class="workspace">
+    <div class="canvas" id="canvas" tabindex="-1">
+      <div class="world" id="world">
+        <svg class="edges" id="edges" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div class="blocks" id="blocks"></div>
+      </div>
+      <div class="empty-hint" id="empty-hint">
+        <p><strong>빈 캔버스예요.</strong></p>
+        <p>빈 곳을 더블클릭하거나 <b>＋ 폴더 추가</b>를 눌러 시작하세요.<br>또는 <b>📋 템플릿</b>에서 예시를 불러올 수 있어요.</p>
+      </div>
+      <div class="zoom" aria-label="확대/축소">
+        <button type="button" id="zoom-out" title="축소">−</button>
+        <button type="button" id="zoom-reset" title="100%로">100%</button>
+        <button type="button" id="zoom-in" title="확대">＋</button>
+        <button type="button" id="zoom-fit" title="전체가 보이게 맞춤">⤢ 맞춤</button>
+      </div>
+    </div>
+
+    <aside class="panel" id="panel" aria-label="속성 패널">
+      <div class="panel-body" id="panel-body"></div>
+    </aside>
+  </main>
+
+  <div class="toast" id="toast" role="status"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
